@@ -1,0 +1,151 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: light;
+  --background: #f5f7fb;
+  --surface: #ffffff;
+  --ink: #182339;
+  --muted: #59667c;
+  --line: #dee5f0;
+  --accent: #3b46c9;
+  --accent-hover: #2935a9;
+  --nav: #151e33;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--background);
+  color: var(--ink);
+  font: 15px/1.55 "Inter", "Segoe UI", system-ui, sans-serif;
+}
+
+:focus-visible {
+  outline: 3px solid #7179f2;
+  outline-offset: 2px;
+}
+
+.topbar {
+  background: var(--nav);
+  color: #e5ebf5;
+  border-bottom: 1px solid #24304b;
+}
+
+.brand-mark {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  background: #555de4;
+  color: #fff;
+  font-weight: 800;
+  font-size: 18px;
+}
+
+.card {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+
+.btn-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: var(--accent);
+  color: #fff;
+  font-weight: 650;
+  padding: 9px 16px;
+  cursor: pointer;
+}
+
+.btn-primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+
+.btn-primary:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.btn-secondary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border: 1px solid #cfd8ea;
+  border-radius: 8px;
+  background: #eef1fb;
+  color: #2b369c;
+  font-weight: 650;
+  padding: 8px 14px;
+  cursor: pointer;
+}
+
+.btn-secondary:hover:not(:disabled) {
+  background: #e1e6f8;
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+.badge-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.badge-ready,
+.badge-pass {
+  background: #e6f7ef;
+  color: #176044;
+}
+
+.badge-blocked,
+.badge-blocker {
+  background: #fcecef;
+  color: #9d2940;
+}
+
+.badge-review,
+.badge-warning {
+  background: #fdf4dc;
+  color: #765407;
+}
+
+.badge-info,
+.badge-incomplete {
+  background: #eef0ff;
+  color: #3842aa;
+}
+
+.code-panel {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 13px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: #f5f7fc;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 14px;
+  max-height: 420px;
+  overflow-y: auto;
+}

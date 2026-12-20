@@ -1,0 +1,25 @@
+# Copy this workflow into your app repository (.github/workflows/apppulse-qa.yml)
+# to run universal runtime + visual checks in CI with zero server cost.
+name: AppPulse QA
+
+on:
+  pull_request:
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install Playwright & Chromium
+        run: npm i -D playwright && npx playwright install --with-deps chromium
+      - name: Run AppPulse QA against your preview or local server
+        run: npx tsx path/to/apppulse-cli.ts run https://your-preview-url.example --out apppulse-bundle.json --build "${{ github.sha }}"
+      - name: Upload evidence bundle
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: apppulse-bundle
+          path: apppulse-bundle.json
