@@ -300,6 +300,41 @@ export function extractSameOriginScriptUrls(baseUrl: string, html: string, maxSc
   return urls;
 }
 
+export async function safeFetchXml(
+  input: string,
+  options: { maxBytes?: number; timeoutMs?: number; resolve?: (hostname: string) => Promise<PinnedAddress[]> } = {}
+): Promise<{ finalUrl: string; status: number; xml: string }> {
+  const maxBytes = options.maxBytes ?? 1024 * 1024;
+  const timeoutMs = options.timeoutMs ?? 5000;
+  let currentTarget = validateExternalHttpsUrl(input);
+
+  for (let hop = 0; hop <= DEFAULT_MAX_REDIRECTS; hop += 1) {
+    const pinned = await pinPublicEndpoint(currentTarget, options.resolve);
+    const result = await fetchPinnedOnce(currentTarget, pinned, {
+      maxBytes,
+      timeoutMs,
+      accept: "application/xml,text/xml,text/plain;q=0.9,*/*;q=0.1",
+      allowedContentType: /\b(application\/xml|text\/xml|text\/plain|application\/rss\+xml)\b/i
+    });
+
+    if (result.kind === "ok") {
+      return {
+        finalUrl: currentTarget.toString(),
+        status: result.status,
+        xml: result.body.toString("utf8")
+      };
+    }
+
+    const location = result.location.trim();
+    if (!location || hop >= DEFAULT_MAX_REDIRECTS) {
+      throw new Error("Could not follow sitemap redirect.");
+    }
+    currentTarget = validateExternalHttpsUrl(new URL(location, currentTarget).toString());
+  }
+
+  throw new Error("Could not follow sitemap redirect.");
+}
+
 export async function safeFetchSameOriginScripts(
   baseUrl: string,
   html: string,

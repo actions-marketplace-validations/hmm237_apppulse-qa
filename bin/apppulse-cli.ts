@@ -14,9 +14,13 @@ import {
   generateBriefMarkdown,
   generateBundleBriefMarkdown,
   generateBundleFixPrompt,
-  generateFixPrompt
+  generateFixPrompt,
+  generatePrCommentMarkdown,
+  generateSiteBriefMarkdown,
+  generateSiteFixPrompt
 } from "../lib/prompts";
 import { viewports } from "../lib/quality";
+import { runSiteAudit } from "../lib/sitemap";
 import { pinPublicEndpoint, safeFetchHtml, validateExternalHttpsUrl } from "../lib/target-safety";
 
 const MAX_LOCAL_HTML_BYTES = 2 * 1024 * 1024;
@@ -358,7 +362,11 @@ async function handleRun(args: string[]): Promise<number> {
         score: evaluated.score
       };
 
+      const prCommentFile = getFlag(args, "--pr-comment");
       await writeFile(resolve(outFile), JSON.stringify(bundle, null, 2), "utf8");
+      if (prCommentFile) {
+        await writeFile(resolve(prCommentFile), generatePrCommentMarkdown(bundle), "utf8");
+      }
       console.log(
         `[AppPulse QA] Saved bundle to ${outFile} | ${bundle.readiness} (${bundle.score}/100) | ` +
           `${runtimeChecks.filter(c => c.status === "failed").length} failed runtime check(s)`
@@ -370,6 +378,33 @@ async function handleRun(args: string[]): Promise<number> {
   } finally {
     await browser.close();
   }
+}
+
+async function handleSite(args: string[]): Promise<number> {
+  const targetUrl = args[0];
+  if (!targetUrl) {
+    console.error("Error: Missing <https://url> argument for site audit.");
+    printHelp();
+    return 2;
+  }
+  const maxPages = Number(getFlag(args, "--max-pages") ?? "8");
+  const outFile = getFlag(args, "--out");
+  const briefFile = getFlag(args, "--brief");
+  const promptFile = getFlag(args, "--prompt");
+
+  const report = await runSiteAudit(targetUrl, {
+    maxPages: Number.isFinite(maxPages) ? maxPages : 8
+  });
+
+  if (outFile) await writeFile(resolve(outFile), JSON.stringify(report, null, 2), "utf8");
+  if (briefFile) await writeFile(resolve(briefFile), generateSiteBriefMarkdown(report), "utf8");
+  if (promptFile) await writeFile(resolve(promptFile), generateSiteFixPrompt(report), "utf8");
+
+  console.log(
+    `[AppPulse QA] Site ${report.siteUrl} (${report.pagesAudited} pages via ${report.discoverySource}) | ` +
+      `${report.readiness} | avg ${report.averageScore}/100 (lowest ${report.lowestScore}/100)`
+  );
+  return report.readiness === "BLOCKED" ? 1 : 0;
 }
 
 async function handleCompare(args: string[]): Promise<number> {
@@ -385,6 +420,7 @@ async function handleCompare(args: string[]): Promise<number> {
   const outFile = getFlag(args, "--out");
   const briefFile = getFlag(args, "--brief");
   const promptFile = getFlag(args, "--prompt");
+  const prCommentFile = getFlag(args, "--pr-comment");
 
   const baseline = validateEvidenceBundle(JSON.parse(await readFile(resolve(baselinePath), "utf8")));
   const candidate = validateEvidenceBundle(JSON.parse(await readFile(resolve(candidatePath), "utf8")));
@@ -393,6 +429,7 @@ async function handleCompare(args: string[]): Promise<number> {
   if (outFile) await writeFile(resolve(outFile), JSON.stringify(comparison, null, 2), "utf8");
   if (briefFile) await writeFile(resolve(briefFile), generateBundleBriefMarkdown(candidate, comparison), "utf8");
   if (promptFile) await writeFile(resolve(promptFile), generateBundleFixPrompt(candidate, comparison), "utf8");
+  if (prCommentFile) await writeFile(resolve(prCommentFile), generatePrCommentMarkdown(candidate, comparison), "utf8");
 
   console.log(
     `[AppPulse QA] Compare verdict: ${comparison.verdict} (score delta ${comparison.scoreDelta >= 0 ? "+" : ""}${comparison.scoreDelta}) | ` +
@@ -412,6 +449,8 @@ async function main() {
   let exitCode = 0;
   if (command === "static") {
     exitCode = await handleStatic(rest);
+  } else if (command === "site") {
+    exitCode = await handleSite(rest);
   } else if (command === "run") {
     exitCode = await handleRun(rest);
   } else if (command === "compare") {

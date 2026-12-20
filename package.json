@@ -4,7 +4,8 @@
   "private": false,
   "license": "MIT",
   "bin": {
-    "apppulse-qa": "./bin/apppulse-cli.ts"
+    "apppulse-qa": "./bin/apppulse-cli.ts",
+    "apppulse-mcp": "./bin/apppulse-mcp.ts"
   },
   "engines": {
     "node": ">=22.13"
@@ -16,6 +17,7 @@
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
     "cli": "tsx bin/apppulse-cli.ts",
+    "mcp": "tsx bin/apppulse-mcp.ts",
     "test:unit": "node --import tsx --test tests/unit/*.test.ts"
   },
   "dependencies": {

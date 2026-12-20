@@ -831,55 +831,56 @@ export function EvidenceClient() {
 
 const CLI_SNIPPETS = [
   {
-    id: "setup",
-    title: "1. Clone & install AppPulse QA CLI once (or run from any project)",
-    code: `git clone ${REPO_URL}.git
-cd apppulse-qa && npm ci`
-  },
-  {
-    id: "static",
-    title: "2. Static audit (URL or local HTML)",
-    code: `npm run cli -- static https://example.com --brief BRIEF.md --prompt fix.txt
-npm run cli -- static ./index.html --out report.json --fail-on blocker`
-  },
-  {
-    id: "run",
-    title: "3. Universal Playwright runtime + visual bundle",
-    code: `npm i -D playwright && npx playwright install chromium
-npm run cli -- run http://127.0.0.1:3000 --allow-local --out apppulse-bundle.json --build v1.0.0`
-  },
-  {
-    id: "compare",
-    title: "4. Compare baseline vs. candidate bundles",
-    code: `npm run cli -- compare baseline.json candidate.json --tolerance 0.1 --out diff.json --prompt fix.txt`
-  },
-  {
     id: "gha",
-    title: "5. GitHub Actions CI workflow (works in any external repo, zero server cost)",
-    code: `name: AppPulse QA
+    title: "1. GitHub PR Bot (1-step Reusable Action — posts score, visual diff & AI Fix Prompt on PRs)",
+    code: `name: AppPulse QA PR Gate
 on: [pull_request]
+permissions:
+  contents: read
+  pull-requests: write
 jobs:
-  audit:
+  qa:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: hmm237/apppulse-qa@main
         with:
-          repository: hmm237/apppulse-qa
-          path: .apppulse-qa
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-      - working-directory: .apppulse-qa
-        run: |
-          npm ci
-          npm i -D playwright
-          npx playwright install --with-deps chromium
-          npm run cli -- run https://your-preview.example --out ../apppulse-bundle.json
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: apppulse-bundle
-          path: apppulse-bundle.json`
+          url: https://your-preview.example
+          baseline: .apppulse/baseline.json   # optional visual regression baseline
+          tolerance: "0.1"
+          post-comment: "true"
+          fail-on-regression: "true"`
+  },
+  {
+    id: "mcp",
+    title: "2. MCP Server for Cursor, Claude Code & Antigravity (zero server cost)",
+    code: `{
+  "mcpServers": {
+    "apppulse-qa": {
+      "command": "npx",
+      "args": ["--yes", "tsx", "/path/to/apppulse-qa/bin/apppulse-mcp.ts"]
+    }
+  }
+}`
+  },
+  {
+    id: "setup",
+    title: "3. Local CLI setup (static, sitemap crawl, Playwright runtime & bundle diff)",
+    code: `git clone ${REPO_URL}.git
+cd apppulse-qa && npm ci
+npm run cli -- static https://example.com --brief BRIEF.md --prompt fix.txt
+npm run cli -- site https://example.com --max-pages 8 --prompt site-fix.txt`
+  },
+  {
+    id: "run",
+    title: "4. Universal Playwright runtime + visual bundle",
+    code: `npm i -D playwright && npx playwright install chromium
+npm run cli -- run http://127.0.0.1:3000 --allow-local --out apppulse-bundle.json --pr-comment pr-comment.md`
+  },
+  {
+    id: "compare",
+    title: "5. Compare baseline vs. candidate bundles",
+    code: `npm run cli -- compare baseline.json candidate.json --tolerance 0.1 --out diff.json --prompt fix.txt --pr-comment pr-comment.md`
   }
 ];
 
@@ -900,7 +901,7 @@ export function CliGuideClient() {
     <div className="space-y-4">
       <section className="card p-5 space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="font-bold text-[#182339]">Bring-Your-Own Runner (CLI &amp; GitHub Actions)</h2>
+          <h2 className="font-bold text-[#182339]">GitHub PR Bot, MCP Server &amp; BYO Playwright CLI</h2>
           <a
             href={REPO_URL}
             target="_blank"
@@ -911,9 +912,10 @@ export function CliGuideClient() {
           </a>
         </div>
         <p className="text-sm text-[#59667c]">
-          Keep your cloud hosting free by running headless Chromium on your own machine or GitHub Actions CI,
-          then uploading <code className="font-mono text-xs bg-[#eef1f7] px-1.5 py-0.5 rounded">apppulse-bundle.json</code>{" "}
-          into the <strong>Evidence &amp; Visual Diff</strong> tab.
+          Automate pull-request QA comments with <code className="font-mono text-xs bg-[#eef1f7] px-1.5 py-0.5 rounded">uses: hmm237/apppulse-qa@main</code>,
+          connect AI coding agents via the local <strong>MCP Server</strong> (<code className="font-mono text-xs bg-[#eef1f7] px-1.5 py-0.5 rounded">audit_url</code>,{" "}
+          <code className="font-mono text-xs bg-[#eef1f7] px-1.5 py-0.5 rounded">audit_sitemap</code>, <code className="font-mono text-xs bg-[#eef1f7] px-1.5 py-0.5 rounded">compare_bundles</code>),
+          or upload <code className="font-mono text-xs bg-[#eef1f7] px-1.5 py-0.5 rounded">apppulse-bundle.json</code> into <strong>Evidence &amp; Visual Diff</strong>.
         </p>
       </section>
 
