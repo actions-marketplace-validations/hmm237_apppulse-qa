@@ -231,9 +231,9 @@ export function EvidenceClient() {
           </button>
         </div>
 
-        <div className="grid sm:grid-cols-3 gap-3">
-          <label className="block space-y-1">
-            <span className="text-xs font-semibold text-[#182339]">
+        <div className="grid sm:grid-cols-3 gap-3 items-end">
+          <label className="block space-y-1 min-w-0">
+            <span className="block text-xs font-semibold text-[#182339] truncate">
               Baseline Bundle (.json) {baselineName ? `· ${baselineName}` : ""}
             </span>
             <input
@@ -243,8 +243,8 @@ export function EvidenceClient() {
               className="w-full rounded-lg border border-[#c9d3e5] bg-white px-3 py-1.5 text-sm"
             />
           </label>
-          <label className="block space-y-1">
-            <span className="text-xs font-semibold text-[#182339]">
+          <label className="block space-y-1 min-w-0">
+            <span className="block text-xs font-semibold text-[#182339] truncate">
               Candidate Bundle (.json) {candidateName ? `· ${candidateName}` : ""}
             </span>
             <input
@@ -254,8 +254,8 @@ export function EvidenceClient() {
               className="w-full rounded-lg border border-[#c9d3e5] bg-white px-3 py-1.5 text-sm"
             />
           </label>
-          <label className="block space-y-1">
-            <span className="text-xs font-semibold text-[#182339]">Pixel Tolerance (0–5%)</span>
+          <label className="block space-y-1 min-w-0">
+            <span className="block text-xs font-semibold text-[#182339] truncate">Pixel Tolerance (0–5%)</span>
             <input
               type="number"
               min="0"
