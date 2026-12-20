@@ -26,10 +26,24 @@ const SECURITY_HEADERS = [
   {
     key: "Permissions-Policy",
     value: "camera=(), microphone=(), geolocation=()"
+  },
+  {
+    key: "Cross-Origin-Opener-Policy",
+    value: "same-origin"
+  },
+  {
+    key: "Cross-Origin-Resource-Policy",
+    value: "same-origin"
+  },
+  {
+    key: "X-Robots-Tag",
+    value: "noai, noimageai"
   }
 ];
 
 const config: NextConfig = {
+  poweredByHeader: false,
+  productionBrowserSourceMaps: false,
   turbopack: { root: resolve(process.cwd()) },
   outputFileTracingRoot: resolve(process.cwd()),
   async headers() {
@@ -37,6 +51,15 @@ const config: NextConfig = {
       {
         source: "/(.*)",
         headers: SECURITY_HEADERS
+      },
+      {
+        source: "/api/(.*)",
+        headers: [
+          {
+            key: "X-Robots-Tag",
+            value: "noindex, nofollow, noai, noimageai"
+          }
+        ]
       }
     ];
   }
