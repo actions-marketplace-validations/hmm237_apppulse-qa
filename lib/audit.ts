@@ -13,6 +13,11 @@ export interface AuditFinding {
   fix: string;
 }
 
+export interface ExternalScriptSample {
+  url: string;
+  content: string;
+}
+
 export interface AuditInput {
   mode: "url" | "html";
   target: string;
@@ -21,6 +26,9 @@ export interface AuditInput {
   httpStatus?: number;
   byteLength?: number;
   durationMs?: number;
+  externalScripts?: ExternalScriptSample[];
+  cookieIssues?: string[];
+  redirectChain?: string[];
 }
 
 export interface AuditSummary {
@@ -38,6 +46,8 @@ export interface AuditReport {
   target: string;
   auditedAt: string;
   httpStatus?: number;
+  redirectedFrom?: string;
+  scannedScripts?: number;
   byteLength: number;
   durationMs: number;
   readiness: ReadinessVerdict;
@@ -110,8 +120,54 @@ function getHeader(headers: Record<string, string>, name: string): string | unde
   return undefined;
 }
 
+function stripHtmlComments(html: string): string {
+  return html.replace(/<!--[\s\S]*?-->/g, "");
+}
+
+function decodeHtmlEntities(text: string): string {
+  return text
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, "\"")
+    .replace(/&#39;|&#x27;/gi, "'")
+    .replace(/&#(\d+);/g, (_match, dec: string) => {
+      const code = Number(dec);
+      return Number.isFinite(code) && code >= 32 && code <= 0x10ffff ? String.fromCodePoint(code) : "";
+    })
+    .replace(/&#x([0-9a-f]+);/gi, (_match, hex: string) => {
+      const code = Number.parseInt(hex, 16);
+      return Number.isFinite(code) && code >= 32 && code <= 0x10ffff ? String.fromCodePoint(code) : "";
+    });
+}
+
 function stripTags(html: string): string {
-  return html.replace(/<[^>]*>/g, " ").replace(/&nbsp;/gi, " ").replace(/\s+/g, " ").trim();
+  return decodeHtmlEntities(html.replace(/<[^>]*>/g, " ")).replace(/\s+/g, " ").trim();
+}
+
+function hasInnerAccessibleName(innerHtml: string): boolean {
+  for (const imgMatch of innerHtml.matchAll(/<img\b[^>]*>/gi)) {
+    const alt = (getAttributeValue(imgMatch[0], "alt") ?? "").trim();
+    if (alt.length > 0) return true;
+  }
+  for (const tagMatch of innerHtml.matchAll(/<[a-z0-9-]+\b[^>]*>/gi)) {
+    const ariaLabel = (getAttributeValue(tagMatch[0], "aria-label") ?? "").trim();
+    if (ariaLabel.length > 0) return true;
+  }
+  for (const titleMatch of innerHtml.matchAll(/<title\b[^>]*>([\s\S]*?)<\/title>/gi)) {
+    if (stripTags(titleMatch[1]).length > 0) return true;
+  }
+  return false;
+}
+
+function formatScriptLabel(url: string): string {
+  try {
+    const parsed = new URL(url);
+    return parsed.pathname.slice(0, 80) || url.slice(0, 80);
+  } catch {
+    return url.slice(0, 80);
+  }
 }
 
 function hasAttribute(tag: string, name: string): boolean {
@@ -139,6 +195,8 @@ function severityToOutcome(severity: AuditSeverity): CheckOutcome {
 
 export function runStaticAudit(input: AuditInput): AuditReport {
   const html = input.html ?? "";
+  const cleanHtml = stripHtmlComments(html);
+  const externalScripts = input.externalScripts ?? [];
   const byteLength = input.byteLength ?? Buffer.byteLength(html, "utf8");
   const durationMs = input.durationMs ?? 0;
   const headers = input.headers ?? {};
@@ -147,34 +205,53 @@ export function runStaticAudit(input: AuditInput): AuditReport {
   // ── 1. Security & Secrets ────────────────────────────────────────────────
   let secretCount = 0;
   for (const rule of SECRET_PATTERNS) {
-    const matches = html.match(rule.pattern);
-    if (!matches?.length) continue;
-    secretCount += matches.length;
-    const redactedSamples = [...new Set(matches)].slice(0, 3).map(redactSecret);
+    const htmlMatches = html.match(rule.pattern) ?? [];
+    const scriptHits: Array<{ label: string; matches: string[] }> = [];
+    for (const script of externalScripts) {
+      const m = script.content.match(rule.pattern);
+      if (m?.length) {
+        scriptHits.push({ label: formatScriptLabel(script.url), matches: m });
+      }
+    }
+    const totalMatches = htmlMatches.length + scriptHits.reduce((sum, s) => sum + s.matches.length, 0);
+    if (totalMatches === 0) continue;
+    secretCount += totalMatches;
+    const allMatches = [...htmlMatches, ...scriptHits.flatMap(s => s.matches)];
+    const redactedSamples = [...new Set(allMatches)].slice(0, 3).map(redactSecret);
+    const locationText =
+      htmlMatches.length > 0 && scriptHits.length > 0
+        ? `client HTML and ${scriptHits.length} JS bundle${scriptHits.length === 1 ? "" : "s"} (${scriptHits.map(s => s.label).slice(0, 2).join(", ")})`
+        : scriptHits.length > 0
+          ? `client JS bundle (${scriptHits.map(s => s.label).slice(0, 2).join(", ")})`
+          : "client HTML";
     findings.push({
       id: rule.id,
       category: "security",
       severity: "blocker",
-      title: `Potential ${rule.label} exposed in client HTML`,
-      detail: `Found ${matches.length} match${matches.length === 1 ? "" : "es"} in the HTML response. Client-side keys can be extracted by any visitor.`,
+      title: `Potential ${rule.label} exposed in ${locationText}`,
+      detail: `Found ${totalMatches} match${totalMatches === 1 ? "" : "es"} in ${locationText}. Client-side keys can be extracted by any visitor.`,
       evidence: redactedSamples.join(", "),
       fix: `Move this credential to a server-side environment variable, proxy calls through a backend route, and rotate the exposed ${rule.label}.`
     });
   }
   if (secretCount === 0) {
+    const scopeText =
+      externalScripts.length > 0
+        ? `HTML and ${externalScripts.length} same-origin JS bundle${externalScripts.length === 1 ? "" : "s"}`
+        : "HTML";
     findings.push({
       id: "secrets-clean",
       category: "security",
       severity: "pass",
       title: "No common leaked secrets detected",
-      detail: "Scanned HTML for OpenAI, Anthropic, AWS, Google, Stripe, GitHub, private key, and Supabase service_role JWT patterns.",
+      detail: `Scanned ${scopeText} for OpenAI, Anthropic, AWS, Google, Stripe, GitHub, private key, and Supabase service_role JWT patterns.`,
       fix: "No action required."
     });
   }
 
-  // Mixed content (ignore XML namespaces like w3.org)
+  // Mixed content (ignore XML namespaces like w3.org and HTML comments)
   const mixedMatches: string[] = [];
-  for (const match of html.matchAll(/\b(?:src|href)\s*=\s*(?:"(http:\/\/[^"]*)"|'(http:\/\/[^']*)')/gi)) {
+  for (const match of cleanHtml.matchAll(/\b(?:src|href)\s*=\s*(?:"(http:\/\/[^"]*)"|'(http:\/\/[^']*)')/gi)) {
     const url = match[1] ?? match[2] ?? "";
     if (!/^http:\/\/(?:www\.)?w3\.org\//i.test(url)) {
       mixedMatches.push(url.slice(0, 90));
@@ -202,7 +279,7 @@ export function runStaticAudit(input: AuditInput): AuditReport {
   }
 
   // javascript: URIs
-  const jsLinkMatches = html.match(/\bhref\s*=\s*(?:"\s*javascript:[^"]*"|'\s*javascript:[^']*')/gi) ?? [];
+  const jsLinkMatches = cleanHtml.match(/\bhref\s*=\s*(?:"\s*javascript:[^"]*"|'\s*javascript:[^']*')/gi) ?? [];
   if (jsLinkMatches.length > 0) {
     findings.push({
       id: "javascript-uri",
@@ -217,7 +294,7 @@ export function runStaticAudit(input: AuditInput): AuditReport {
 
   // target="_blank" without noopener/noreferrer
   let unsafeBlankCount = 0;
-  for (const match of html.matchAll(/<a\b[^>]*>/gi)) {
+  for (const match of cleanHtml.matchAll(/<a\b[^>]*>/gi)) {
     const tag = match[0];
     const target = getAttributeValue(tag, "target");
     if (target?.toLowerCase() !== "_blank") continue;
@@ -339,15 +416,61 @@ export function runStaticAudit(input: AuditInput): AuditReport {
         fix: "No action required."
       });
     }
+
+    const referrerPolicy = getHeader(headers, "referrer-policy");
+    if (!referrerPolicy) {
+      findings.push({
+        id: "header-referrer-missing",
+        category: "security",
+        severity: "info",
+        title: "Missing Referrer-Policy header",
+        detail: "Without Referrer-Policy, sensitive URL paths or query parameters may leak to third-party origins.",
+        fix: "Add Referrer-Policy: strict-origin-when-cross-origin."
+      });
+    } else {
+      findings.push({
+        id: "header-referrer-present",
+        category: "security",
+        severity: "pass",
+        title: "Referrer-Policy header present",
+        detail: "Referrer leakage is controlled by a Referrer-Policy header.",
+        evidence: referrerPolicy.slice(0, 80),
+        fix: "No action required."
+      });
+    }
+
+    const acao = getHeader(headers, "access-control-allow-origin")?.trim();
+    if (acao === "*") {
+      findings.push({
+        id: "header-cors-wildcard",
+        category: "security",
+        severity: "warning",
+        title: "Permissive wildcard CORS header (Access-Control-Allow-Origin: *)",
+        detail: "Allowing any origin to read responses can expose user-specific or authenticated data.",
+        evidence: "Access-Control-Allow-Origin: *",
+        fix: "Restrict Access-Control-Allow-Origin to explicit trusted origins or omit it on HTML pages."
+      });
+    }
+
+    const cookieIssues = input.cookieIssues ?? [];
+    if (cookieIssues.length > 0) {
+      findings.push({
+        id: "cookie-flags-weak",
+        category: "security",
+        severity: "warning",
+        title: `${cookieIssues.length} Set-Cookie header${cookieIssues.length === 1 ? "" : "s"} missing security flags`,
+        detail: "Cookies without Secure, HttpOnly, or SameSite flags are more vulnerable to interception or CSRF.",
+        evidence: cookieIssues.slice(0, 3).join("; "),
+        fix: "Set Secure, HttpOnly, and SameSite=Lax (or Strict) on session and auth cookies."
+      });
+    }
   }
 
   // ── 2. Mobile & UX Readiness ─────────────────────────────────────────────
-  const metaTags = html.match(/<meta\b[^>]*>/gi) ?? [];
-  const hasViewport = metaTags.some(tag => {
-    const name = getAttributeValue(tag, "name")?.toLowerCase();
-    const content = getAttributeValue(tag, "content")?.toLowerCase() ?? "";
-    return name === "viewport" && content.includes("width=device-width");
-  });
+  const metaTags = cleanHtml.match(/<meta\b[^>]*>/gi) ?? [];
+  const viewportTag = metaTags.find(tag => getAttributeValue(tag, "name")?.toLowerCase() === "viewport");
+  const viewportContent = (viewportTag ? getAttributeValue(viewportTag, "content") ?? "" : "").toLowerCase();
+  const hasViewport = viewportContent.includes("width=device-width");
   if (!hasViewport) {
     findings.push({
       id: "viewport-missing",
@@ -366,9 +489,26 @@ export function runStaticAudit(input: AuditInput): AuditReport {
       detail: "Found width=device-width viewport configuration.",
       fix: "No action required."
     });
+    const disablesZoom =
+      /\buser-scalable\s*=\s*(?:no|0)\b/i.test(viewportContent) ||
+      (() => {
+        const m = viewportContent.match(/\bmaximum-scale\s*=\s*([0-9.]+)/i);
+        return m ? Number(m[1]) < 2 : false;
+      })();
+    if (disablesZoom) {
+      findings.push({
+        id: "viewport-zoom-disabled",
+        category: "accessibility",
+        severity: "warning",
+        title: "Viewport meta tag restricts pinch-to-zoom",
+        detail: "Setting user-scalable=no or maximum-scale<2 prevents low-vision users from zooming on mobile devices.",
+        evidence: viewportContent.slice(0, 100),
+        fix: "Remove user-scalable=no and maximum-scale restrictions from the viewport meta tag."
+      });
+    }
   }
 
-  const titleMatch = html.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i);
+  const titleMatch = cleanHtml.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i);
   const titleText = titleMatch ? stripTags(titleMatch[1]) : "";
   if (!titleText) {
     findings.push({
@@ -405,11 +545,20 @@ export function runStaticAudit(input: AuditInput): AuditReport {
       detail: "Search engines and link previews fall back to arbitrary page snippets without a meta description.",
       fix: "Add <meta name=\"description\" content=\"Short summary of your app.\" /> inside <head>."
     });
+  } else {
+    findings.push({
+      id: "meta-description-present",
+      category: "mobile-ux",
+      severity: "pass",
+      title: "Meta description present",
+      detail: "The document includes a non-empty meta description.",
+      fix: "No action required."
+    });
   }
 
   // Dead placeholder links
   let deadLinkCount = 0;
-  for (const match of html.matchAll(/<a\b[^>]*>/gi)) {
+  for (const match of cleanHtml.matchAll(/<a\b[^>]*>/gi)) {
     const tag = match[0];
     if (!hasAttribute(tag, "href")) continue;
     const href = (getAttributeValue(tag, "href") ?? "").trim();
@@ -471,7 +620,7 @@ export function runStaticAudit(input: AuditInput): AuditReport {
   }
 
   // ── 3. Accessibility Basics ──────────────────────────────────────────────
-  const htmlTagMatch = html.match(/<html\b[^>]*>/i);
+  const htmlTagMatch = cleanHtml.match(/<html\b[^>]*>/i);
   const langValue = htmlTagMatch ? (getAttributeValue(htmlTagMatch[0], "lang") ?? "").trim() : "";
   if (!langValue) {
     findings.push({
@@ -494,7 +643,7 @@ export function runStaticAudit(input: AuditInput): AuditReport {
   }
 
   let missingAltCount = 0;
-  for (const match of html.matchAll(/<img\b[^>]*>/gi)) {
+  for (const match of cleanHtml.matchAll(/<img\b[^>]*>/gi)) {
     const tag = match[0];
     if (!hasAttribute(tag, "alt")) {
       missingAltCount += 1;
@@ -522,14 +671,14 @@ export function runStaticAudit(input: AuditInput): AuditReport {
   }
 
   let unlabeledButtonCount = 0;
-  for (const match of html.matchAll(/<button\b([^>]*)>([\s\S]*?)<\/button>/gi)) {
+  for (const match of cleanHtml.matchAll(/<button\b([^>]*)>([\s\S]*?)<\/button>/gi)) {
     const attrs = match[1] ?? "";
     const inner = match[2] ?? "";
     const text = stripTags(inner);
     const hasAriaLabel = Boolean((getAttributeValue(` ${attrs}`, "aria-label") ?? "").trim());
     const hasAriaLabelledBy = Boolean((getAttributeValue(` ${attrs}`, "aria-labelledby") ?? "").trim());
     const hasTitle = Boolean((getAttributeValue(` ${attrs}`, "title") ?? "").trim());
-    if (!text && !hasAriaLabel && !hasAriaLabelledBy && !hasTitle) {
+    if (!text && !hasAriaLabel && !hasAriaLabelledBy && !hasTitle && !hasInnerAccessibleName(inner)) {
       unlabeledButtonCount += 1;
     }
   }
@@ -541,7 +690,7 @@ export function runStaticAudit(input: AuditInput): AuditReport {
       title: `${unlabeledButtonCount} unlabeled <button> element${unlabeledButtonCount === 1 ? "" : "s"}`,
       detail: "Icon-only buttons without text or aria-label are invisible to assistive technology.",
       evidence: `${unlabeledButtonCount} button tag${unlabeledButtonCount === 1 ? "" : "s"}`,
-      fix: "Add visible button text or an aria-label describing the button's action."
+      fix: "Add visible button text, an aria-label, or a child <img alt=\"...\"> describing the button's action."
     });
   } else {
     findings.push({
@@ -549,21 +698,82 @@ export function runStaticAudit(input: AuditInput): AuditReport {
       category: "accessibility",
       severity: "pass",
       title: "All <button> elements have accessible names",
-      detail: "No empty buttons without text, aria-label, aria-labelledby, or title were found.",
+      detail: "No empty buttons without text, aria-label, aria-labelledby, title, or labeled icon were found.",
       fix: "No action required."
     });
   }
 
-  const hasH1 = /<h1\b[^>]*>[\s\S]*?<\/h1>/i.test(html);
-  if (!hasH1) {
+  // Unlabeled form controls (<input>, <select>, <textarea>)
+  const labelForIds = new Set<string>();
+  for (const match of cleanHtml.matchAll(/<label\b[^>]*>/gi)) {
+    const forId = (getAttributeValue(match[0], "for") ?? "").trim();
+    if (forId) labelForIds.add(forId);
+  }
+  const htmlOutsideLabels = cleanHtml.replace(/<label\b[^>]*>[\s\S]*?<\/label>/gi, "");
+  let unlabeledControlCount = 0;
+  for (const match of htmlOutsideLabels.matchAll(/<(input|select|textarea)\b[^>]*>/gi)) {
+    const tag = match[0];
+    const tagName = match[1].toLowerCase();
+    if (tagName === "input") {
+      const inputType = (getAttributeValue(tag, "type") ?? "text").toLowerCase();
+      if (["hidden", "submit", "button", "reset", "image"].includes(inputType)) continue;
+    }
+    const id = (getAttributeValue(tag, "id") ?? "").trim();
+    const hasLabelFor = id ? labelForIds.has(id) : false;
+    const hasAriaLabel = Boolean((getAttributeValue(tag, "aria-label") ?? "").trim());
+    const hasAriaLabelledBy = Boolean((getAttributeValue(tag, "aria-labelledby") ?? "").trim());
+    const hasTitle = Boolean((getAttributeValue(tag, "title") ?? "").trim());
+    if (!hasLabelFor && !hasAriaLabel && !hasAriaLabelledBy && !hasTitle) {
+      unlabeledControlCount += 1;
+    }
+  }
+  if (unlabeledControlCount > 0) {
+    findings.push({
+      id: "form-control-unlabeled",
+      category: "accessibility",
+      severity: "warning",
+      title: `${unlabeledControlCount} unlabeled form control${unlabeledControlCount === 1 ? "" : "s"}`,
+      detail: "Inputs, selects, or textareas without an associated <label>, aria-label, or title are hard to navigate with screen readers.",
+      evidence: `${unlabeledControlCount} form element${unlabeledControlCount === 1 ? "" : "s"}`,
+      fix: "Wrap each control in a <label>, link it with <label for=\"id\">, or provide an aria-label."
+    });
+  }
+
+  const h1Matches = cleanHtml.match(/<h1\b[^>]*>[\s\S]*?<\/h1>/gi) ?? [];
+  const looksLikeSpaShell =
+    /<div\b[^>]*\bid\s*=\s*(?:"(?:root|app|__next)"|'(?:root|app|__next)')[^>]*>\s*<\/div>/i.test(cleanHtml) &&
+    /<script\b/i.test(cleanHtml);
+  if (h1Matches.length === 0) {
     findings.push({
       id: "h1-missing",
       category: "accessibility",
       severity: "info",
       title: "No <h1> heading found",
-      detail: "A single top-level heading helps screen readers and users understand the page structure.",
+      detail: looksLikeSpaShell
+        ? "No static <h1> was found in this client-rendered SPA shell. Run the Playwright CLI to verify the hydrated DOM."
+        : "A single top-level heading helps screen readers and users understand the page structure.",
       fix: "Add a clear <h1> heading describing the primary purpose of the page."
     });
+  } else {
+    findings.push({
+      id: "h1-present",
+      category: "accessibility",
+      severity: "pass",
+      title: "Top-level <h1> heading present",
+      detail: `Found ${h1Matches.length} <h1> heading${h1Matches.length === 1 ? "" : "s"} in the document.`,
+      fix: "No action required."
+    });
+    if (h1Matches.length > 1) {
+      findings.push({
+        id: "h1-multiple",
+        category: "accessibility",
+        severity: "info",
+        title: `Multiple <h1> headings found (${h1Matches.length})`,
+        detail: "Using a single primary <h1> per page improves document outline clarity for assistive technology.",
+        evidence: `${h1Matches.length} <h1> elements`,
+        fix: "Keep one primary <h1> and demote secondary section headings to <h2> or lower."
+      });
+    }
   }
 
   // ── Compute summary, score & readiness ───────────────────────────────────
@@ -587,6 +797,8 @@ export function runStaticAudit(input: AuditInput): AuditReport {
     target: normalizeTarget(input.target),
     auditedAt: new Date().toISOString(),
     ...(input.httpStatus !== undefined ? { httpStatus: input.httpStatus } : {}),
+    ...(input.redirectChain?.length ? { redirectedFrom: input.redirectChain[0] } : {}),
+    ...(externalScripts.length > 0 ? { scannedScripts: externalScripts.length } : {}),
     byteLength,
     durationMs,
     readiness,

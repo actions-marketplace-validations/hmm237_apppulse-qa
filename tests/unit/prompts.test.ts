@@ -23,4 +23,15 @@ describe("prompt and brief generators", () => {
     assert.match(brief, /## Next Micro-Step/);
     assert.equal(brief.includes("sk-proj-SYNTHETIC"), false);
   });
+
+  it("omits contradictory fix instructions when audit score is 100/100 READY", () => {
+    const clean = runStaticAudit({
+      mode: "html",
+      target: "clean.html",
+      html: `<!DOCTYPE html><html lang="en"><head><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="description" content="Clean"><title>Clean</title></head><body><h1>Clean</h1></body></html>`
+    });
+    const prompt = generateFixPrompt(clean);
+    assert.match(prompt, /No static audit issues were detected/i);
+    assert.equal(prompt.includes("Apply only the targeted fixes above"), false);
+  });
 });

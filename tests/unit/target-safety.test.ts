@@ -1,6 +1,8 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
+  extractSameOriginScriptUrls,
+  inspectSetCookieHeaders,
   isPublicAddress,
   pinPublicEndpoint,
   validateExternalHttpsUrl
@@ -65,5 +67,31 @@ describe("pinPublicEndpoint", () => {
         ]),
       /private or reserved/i
     );
+  });
+});
+
+describe("extractSameOriginScriptUrls & inspectSetCookieHeaders", () => {
+  it("extracts only same-origin HTTPS script URLs and ignores comments", () => {
+    const html = `
+      <!-- <script src="/ignored.js"></script> -->
+      <script src="/assets/app.js"></script>
+      <script src="https://example.com/assets/vendor.js"></script>
+      <script src="https://cdn.other.com/lib.js"></script>
+      <script src="data:text/javascript,alert(1)"></script>
+    `;
+    const urls = extractSameOriginScriptUrls("https://example.com/page", html);
+    assert.deepEqual(urls, [
+      "https://example.com/assets/app.js",
+      "https://example.com/assets/vendor.js"
+    ]);
+  });
+
+  it("reports missing Set-Cookie flags without leaking cookie values", () => {
+    const issues = inspectSetCookieHeaders([
+      "session=supersecretvalue123; Path=/",
+      "good=abc; Secure; HttpOnly; SameSite=Lax"
+    ]);
+    assert.deepEqual(issues, ["session (missing Secure, HttpOnly, SameSite)"]);
+    assert.equal(issues.join(" ").includes("supersecretvalue123"), false);
   });
 });

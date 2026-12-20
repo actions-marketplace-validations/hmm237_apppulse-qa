@@ -1,9 +1,10 @@
 "use client";
 
-import { useMemo, useState, type ChangeEvent } from "react";
-import type { BundleComparisonResult, EvidenceBundle } from "@/lib/bundle";
+import { useMemo, useRef, useState, type ChangeEvent } from "react";
+import type { BundleComparisonResult, EvidenceBundle, VisualDiffEntry } from "@/lib/bundle";
 
 type OutputTab = "prompt" | "brief" | "json";
+type DiffViewMode = "side-by-side" | "swipe" | "onion";
 
 interface SingleResponse {
   bundle: EvidenceBundle;
@@ -19,6 +20,9 @@ interface CompareResponse {
   briefMarkdown: string;
 }
 
+const REPO_URL = "https://github.com/hmm237/apppulse-qa";
+const OMITTED_PNG_PLACEHOLDER = "[omitted — enable 'Include base64 PNGs' to export raw images]";
+
 function verdictBadgeClass(verdict: BundleComparisonResult["verdict"]): string {
   if (verdict === "PASS") return "badge badge-ready";
   if (verdict === "REGRESSION") return "badge badge-blocked";
@@ -32,7 +36,221 @@ function readinessBadgeClass(readiness: EvidenceBundle["readiness"]): string {
   return "badge badge-incomplete";
 }
 
+function stripBase64FromComparison(comparison: BundleComparisonResult) {
+  return {
+    ...comparison,
+    visualDiffs: comparison.visualDiffs.map(diff => ({
+      ...diff,
+      baselinePngBase64: diff.baselinePngBase64 ? OMITTED_PNG_PLACEHOLDER : undefined,
+      candidatePngBase64: diff.candidatePngBase64 ? OMITTED_PNG_PLACEHOLDER : undefined,
+      diffPngBase64: diff.diffPngBase64 ? OMITTED_PNG_PLACEHOLDER : undefined
+    }))
+  };
+}
+
+function stripBase64FromBundle(bundle: EvidenceBundle) {
+  return {
+    ...bundle,
+    captures: {
+      ...(bundle.captures.desktop
+        ? {
+            desktop: {
+              ...bundle.captures.desktop,
+              pngBase64: bundle.captures.desktop.pngBase64 ? OMITTED_PNG_PLACEHOLDER : ""
+            }
+          }
+        : {}),
+      ...(bundle.captures.mobile
+        ? {
+            mobile: {
+              ...bundle.captures.mobile,
+              pngBase64: bundle.captures.mobile.pngBase64 ? OMITTED_PNG_PLACEHOLDER : ""
+            }
+          }
+        : {})
+    }
+  };
+}
+
+function InteractiveVisualDiff({
+  diff,
+  onZoom
+}: {
+  diff: VisualDiffEntry;
+  onZoom: (src: string, title: string) => void;
+}) {
+  const [viewMode, setViewMode] = useState<DiffViewMode>("side-by-side");
+  const [splitPercent, setSplitPercent] = useState<number>(50);
+  const [opacityPercent, setOpacityPercent] = useState<number>(50);
+
+  const baseSrc = diff.baselinePngBase64 ? `data:image/png;base64,${diff.baselinePngBase64}` : null;
+  const candSrc = diff.candidatePngBase64 ? `data:image/png;base64,${diff.candidatePngBase64}` : null;
+  const diffSrc = diff.diffPngBase64 ? `data:image/png;base64,${diff.diffPngBase64}` : null;
+  const canOverlay = Boolean(baseSrc && candSrc);
+
+  return (
+    <div className="space-y-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="font-semibold text-sm capitalize text-[#182339]">
+            {diff.viewport} viewport
+          </span>
+          <span
+            className={
+              diff.status === "unchanged"
+                ? "badge badge-ready"
+                : diff.status === "changed"
+                  ? "badge badge-warning"
+                  : diff.status === "error"
+                    ? "badge badge-blocked"
+                    : "badge badge-info"
+            }
+          >
+            <span className="badge-dot" aria-hidden="true" />
+            {diff.status}
+            {diff.percent !== null ? ` · ${diff.percent}% (${diff.changedPixels} px)` : ""}
+          </span>
+        </div>
+
+        {canOverlay && (
+          <div className="inline-flex rounded-lg bg-[#eef1f7] p-0.5 gap-0.5" role="group" aria-label={`${diff.viewport} diff view mode`}>
+            {(
+              [
+                ["side-by-side", "Side-by-Side"],
+                ["swipe", "Swipe"],
+                ["onion", "Onion Skin"]
+              ] as const
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                aria-pressed={viewMode === key}
+                onClick={() => setViewMode(key)}
+                className={`px-2 py-1 rounded-md text-xs font-semibold cursor-pointer ${
+                  viewMode === key ? "bg-white text-[#182339] shadow-sm" : "text-[#59667c]"
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {diff.error && <p className="text-xs text-[#9d2940]">{diff.error}</p>}
+
+      {viewMode === "side-by-side" || !canOverlay ? (
+        <div className="grid sm:grid-cols-3 gap-3">
+          {(
+            [
+              ["Baseline", baseSrc, "Not captured."],
+              ["Candidate", candSrc, "Not captured."],
+              ["Pixel Diff (red = changed)", diffSrc, "Diff unavailable."]
+            ] as const
+          ).map(([caption, src, emptyMsg]) => (
+            <figure key={caption} className="rounded-lg border border-[#dee5f0] bg-[#f7f9fc] overflow-hidden">
+              <figcaption className="px-3 py-1.5 text-xs font-semibold border-b border-[#dee5f0] flex items-center justify-between gap-2">
+                <span>{caption}</span>
+                {src && (
+                  <button
+                    type="button"
+                    onClick={() => onZoom(src, `${diff.viewport} — ${caption}`)}
+                    className="text-[11px] text-[#3b46c9] hover:underline cursor-pointer"
+                  >
+                    Zoom
+                  </button>
+                )}
+              </figcaption>
+              {src ? (
+                <button
+                  type="button"
+                  onClick={() => onZoom(src, `${diff.viewport} — ${caption}`)}
+                  className="block w-full cursor-zoom-in"
+                  aria-label={`Zoom ${diff.viewport} ${caption} screenshot`}
+                >
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img
+                    src={src}
+                    alt={`${caption} ${diff.viewport} screenshot`}
+                    className="w-full h-auto object-contain"
+                  />
+                </button>
+              ) : (
+                <p className="p-3 text-xs text-[#59667c]">{emptyMsg}</p>
+              )}
+            </figure>
+          ))}
+        </div>
+      ) : viewMode === "swipe" && baseSrc && candSrc ? (
+        <div className="rounded-lg border border-[#dee5f0] bg-[#f7f9fc] p-3 space-y-2.5">
+          <div className="relative w-full max-w-2xl mx-auto overflow-hidden rounded border border-[#d3dceb] bg-white">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img src={baseSrc} alt={`Baseline ${diff.viewport}`} className="block w-full h-auto" />
+            <div
+              className="absolute inset-0 overflow-hidden"
+              style={{ clipPath: `inset(0 ${100 - splitPercent}% 0 0)` }}
+            >
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img src={candSrc} alt={`Candidate ${diff.viewport}`} className="block w-full h-auto" />
+            </div>
+            <div
+              className="absolute top-0 bottom-0 w-0.5 bg-[#3b46c9] pointer-events-none"
+              style={{ left: `${splitPercent}%` }}
+            />
+          </div>
+          <label className="flex items-center gap-3 max-w-2xl mx-auto text-xs text-[#455269]">
+            <span className="font-semibold">Candidate ({splitPercent}%)</span>
+            <input
+              type="range"
+              min={0}
+              max={100}
+              value={splitPercent}
+              onChange={e => setSplitPercent(Number(e.target.value))}
+              aria-label={`Swipe split percentage for ${diff.viewport}`}
+              className="flex-1"
+            />
+            <span className="font-semibold">Baseline</span>
+          </label>
+        </div>
+      ) : (
+        baseSrc &&
+        candSrc && (
+          <div className="rounded-lg border border-[#dee5f0] bg-[#f7f9fc] p-3 space-y-2.5">
+            <div className="relative w-full max-w-2xl mx-auto overflow-hidden rounded border border-[#d3dceb] bg-white">
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img src={baseSrc} alt={`Baseline ${diff.viewport}`} className="block w-full h-auto" />
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src={candSrc}
+                alt={`Candidate ${diff.viewport}`}
+                className="absolute inset-0 block w-full h-auto"
+                style={{ opacity: opacityPercent / 100 }}
+              />
+            </div>
+            <label className="flex items-center gap-3 max-w-2xl mx-auto text-xs text-[#455269]">
+              <span className="font-semibold">Baseline</span>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                value={opacityPercent}
+                onChange={e => setOpacityPercent(Number(e.target.value))}
+                aria-label={`Candidate opacity for ${diff.viewport}`}
+                className="flex-1"
+              />
+              <span className="font-semibold">Candidate ({opacityPercent}%)</span>
+            </label>
+          </div>
+        )
+      )}
+    </div>
+  );
+}
+
 export function EvidenceClient() {
+  const baselineInputRef = useRef<HTMLInputElement | null>(null);
+  const candidateInputRef = useRef<HTMLInputElement | null>(null);
+
   const [baselineRaw, setBaselineRaw] = useState<string>("");
   const [baselineName, setBaselineName] = useState<string>("");
   const [candidateRaw, setCandidateRaw] = useState<string>("");
@@ -43,7 +261,31 @@ export function EvidenceClient() {
   const [singleResult, setSingleResult] = useState<SingleResponse | null>(null);
   const [compareResult, setCompareResult] = useState<CompareResponse | null>(null);
   const [outputTab, setOutputTab] = useState<OutputTab>("prompt");
+  const [includeBase64InJson, setIncludeBase64InJson] = useState(false);
   const [copied, setCopied] = useState<string | null>(null);
+  const [zoomedImage, setZoomedImage] = useState<{ src: string; title: string } | null>(null);
+
+  function clearSlot(slot: "baseline" | "candidate") {
+    if (slot === "baseline") {
+      setBaselineRaw("");
+      setBaselineName("");
+      if (baselineInputRef.current) baselineInputRef.current.value = "";
+    } else {
+      setCandidateRaw("");
+      setCandidateName("");
+      if (candidateInputRef.current) candidateInputRef.current.value = "";
+    }
+    setError(null);
+  }
+
+  function resetAll() {
+    clearSlot("baseline");
+    clearSlot("candidate");
+    setTolerance("0.1");
+    setSingleResult(null);
+    setCompareResult(null);
+    setError(null);
+  }
 
   async function handleFilePick(
     event: ChangeEvent<HTMLInputElement>,
@@ -52,6 +294,8 @@ export function EvidenceClient() {
     const file = event.target.files?.[0];
     if (!file) return;
     if (file.size > 4 * 1024 * 1024) {
+      setSingleResult(null);
+      setCompareResult(null);
       setError("Bundle JSON file must be 4 MB or smaller.");
       return;
     }
@@ -83,6 +327,8 @@ export function EvidenceClient() {
       });
       const data = await response.json();
       if (!response.ok) {
+        setSingleResult(null);
+        setCompareResult(null);
         setError(typeof data?.error === "string" ? data.error : "Comparison failed.");
         return;
       }
@@ -90,6 +336,8 @@ export function EvidenceClient() {
       setCompareResult(data as CompareResponse);
       setOutputTab("prompt");
     } catch {
+      setSingleResult(null);
+      setCompareResult(null);
       setError("Network error while comparing bundles.");
     } finally {
       setLoading(false);
@@ -108,6 +356,8 @@ export function EvidenceClient() {
       });
       const data = await response.json();
       if (!response.ok) {
+        setSingleResult(null);
+        setCompareResult(null);
         setError(typeof data?.error === "string" ? data.error : "Could not inspect bundle.");
         return;
       }
@@ -115,6 +365,8 @@ export function EvidenceClient() {
       setSingleResult(data as SingleResponse);
       setOutputTab("prompt");
     } catch {
+      setSingleResult(null);
+      setCompareResult(null);
       setError("Network error while inspecting bundle.");
     } finally {
       setLoading(false);
@@ -126,6 +378,8 @@ export function EvidenceClient() {
     const hasBase = Boolean(baselineRaw.trim());
     const hasCand = Boolean(candidateRaw.trim());
     if (!hasBase && !hasCand) {
+      setSingleResult(null);
+      setCompareResult(null);
       setError("Upload at least one apppulse-bundle.json file, or click Load Sample Regression Demo.");
       return;
     }
@@ -137,6 +391,8 @@ export function EvidenceClient() {
         await submitSingle(only);
       }
     } catch {
+      setSingleResult(null);
+      setCompareResult(null);
       setError("Uploaded file is not valid JSON.");
     }
   }
@@ -147,6 +403,8 @@ export function EvidenceClient() {
     try {
       const res = await fetch("/api/sample-bundles", { cache: "no-store" });
       if (!res.ok) {
+        setSingleResult(null);
+        setCompareResult(null);
         setError("Failed to load sample bundles.");
         return;
       }
@@ -160,6 +418,8 @@ export function EvidenceClient() {
       setCandidateRaw(JSON.stringify(candidate));
       await submitCompare(baseline, candidate, tolerance);
     } catch {
+      setSingleResult(null);
+      setCompareResult(null);
       setError("Network error while loading sample regression demo.");
     } finally {
       setLoading(false);
@@ -170,15 +430,21 @@ export function EvidenceClient() {
     if (compareResult) {
       if (outputTab === "prompt") return compareResult.fixPrompt;
       if (outputTab === "brief") return compareResult.briefMarkdown;
-      return JSON.stringify(compareResult.comparison, null, 2);
+      const jsonPayload = includeBase64InJson
+        ? compareResult.comparison
+        : stripBase64FromComparison(compareResult.comparison);
+      return JSON.stringify(jsonPayload, null, 2);
     }
     if (singleResult) {
       if (outputTab === "prompt") return singleResult.fixPrompt;
       if (outputTab === "brief") return singleResult.briefMarkdown;
-      return JSON.stringify(singleResult.bundle, null, 2);
+      const jsonPayload = includeBase64InJson
+        ? singleResult.bundle
+        : stripBase64FromBundle(singleResult.bundle);
+      return JSON.stringify(jsonPayload, null, 2);
     }
     return "";
-  }, [compareResult, singleResult, outputTab]);
+  }, [compareResult, singleResult, outputTab, includeBase64InJson]);
 
   async function handleCopy() {
     if (!activeOutputText) return;
@@ -232,31 +498,73 @@ export function EvidenceClient() {
         </div>
 
         <div className="grid sm:grid-cols-3 gap-3 items-end">
-          <label className="block space-y-1 min-w-0">
-            <span className="block text-xs font-semibold text-[#182339] truncate">
-              Baseline Bundle (.json) {baselineName ? `· ${baselineName}` : ""}
-            </span>
+          <div className="space-y-1 min-w-0">
+            <div className="flex items-center justify-between gap-2">
+              <label htmlFor="evidence-baseline-file" className="text-xs font-semibold text-[#182339] truncate">
+                Baseline Bundle (.json)
+              </label>
+              {baselineRaw && (
+                <button
+                  type="button"
+                  onClick={() => clearSlot("baseline")}
+                  className="text-[11px] text-[#9d2940] hover:underline cursor-pointer shrink-0"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
             <input
+              ref={baselineInputRef}
+              id="evidence-baseline-file"
+              name="baselineBundle"
               type="file"
               accept=".json,application/json"
               onChange={e => void handleFilePick(e, "baseline")}
               className="w-full rounded-lg border border-[#c9d3e5] bg-white px-3 py-1.5 text-sm"
             />
-          </label>
-          <label className="block space-y-1 min-w-0">
-            <span className="block text-xs font-semibold text-[#182339] truncate">
-              Candidate Bundle (.json) {candidateName ? `· ${candidateName}` : ""}
-            </span>
+            {baselineName && (
+              <p className="text-[11px] text-[#176044] truncate" title={baselineName}>
+                Loaded: {baselineName}
+              </p>
+            )}
+          </div>
+
+          <div className="space-y-1 min-w-0">
+            <div className="flex items-center justify-between gap-2">
+              <label htmlFor="evidence-candidate-file" className="text-xs font-semibold text-[#182339] truncate">
+                Candidate Bundle (.json)
+              </label>
+              {candidateRaw && (
+                <button
+                  type="button"
+                  onClick={() => clearSlot("candidate")}
+                  className="text-[11px] text-[#9d2940] hover:underline cursor-pointer shrink-0"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
             <input
+              ref={candidateInputRef}
+              id="evidence-candidate-file"
+              name="candidateBundle"
               type="file"
               accept=".json,application/json"
               onChange={e => void handleFilePick(e, "candidate")}
               className="w-full rounded-lg border border-[#c9d3e5] bg-white px-3 py-1.5 text-sm"
             />
-          </label>
-          <label className="block space-y-1 min-w-0">
+            {candidateName && (
+              <p className="text-[11px] text-[#176044] truncate" title={candidateName}>
+                Loaded: {candidateName}
+              </p>
+            )}
+          </div>
+
+          <label htmlFor="evidence-tolerance" className="block space-y-1 min-w-0">
             <span className="block text-xs font-semibold text-[#182339] truncate">Pixel Tolerance (0–5%)</span>
             <input
+              id="evidence-tolerance"
+              name="pixelTolerance"
               type="number"
               min="0"
               max="5"
@@ -274,14 +582,21 @@ export function EvidenceClient() {
           </div>
         )}
 
-        <button
-          type="button"
-          onClick={() => void handleRun()}
-          disabled={loading}
-          className="btn-primary text-sm"
-        >
-          {loading ? "Processing..." : baselineRaw && candidateRaw ? "Compare Bundles" : "Inspect Bundle"}
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void handleRun()}
+            disabled={loading}
+            className="btn-primary text-sm"
+          >
+            {loading ? "Processing..." : baselineRaw && candidateRaw ? "Compare Bundles" : "Inspect Bundle"}
+          </button>
+          {(baselineRaw || candidateRaw || compareResult || singleResult) && (
+            <button type="button" onClick={resetAll} disabled={loading} className="btn-secondary text-sm">
+              Reset All
+            </button>
+          )}
+        </div>
       </section>
 
       {compareResult && (
@@ -339,80 +654,15 @@ export function EvidenceClient() {
 
           <section className="card overflow-hidden">
             <div className="px-5 py-3.5 border-b border-[#dee5f0]">
-              <h3 className="font-bold text-[#182339]">Side-by-Side Visual Diff (Pixelmatch)</h3>
+              <h3 className="font-bold text-[#182339]">Interactive Visual Diff (Pixelmatch)</h3>
             </div>
             <div className="p-5 space-y-6">
               {compareResult.comparison.visualDiffs.map(diff => (
-                <div key={diff.viewport} className="space-y-2.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-semibold text-sm capitalize text-[#182339]">
-                      {diff.viewport} viewport
-                    </span>
-                    <span
-                      className={
-                        diff.status === "unchanged"
-                          ? "badge badge-ready"
-                          : diff.status === "changed"
-                            ? "badge badge-warning"
-                            : diff.status === "error"
-                              ? "badge badge-blocked"
-                              : "badge badge-info"
-                      }
-                    >
-                      <span className="badge-dot" aria-hidden="true" />
-                      {diff.status}
-                      {diff.percent !== null ? ` · ${diff.percent}% (${diff.changedPixels} px)` : ""}
-                    </span>
-                  </div>
-                  {diff.error && <p className="text-xs text-[#9d2940]">{diff.error}</p>}
-                  <div className="grid sm:grid-cols-3 gap-3">
-                    <figure className="rounded-lg border border-[#dee5f0] bg-[#f7f9fc] overflow-hidden">
-                      <figcaption className="px-3 py-1.5 text-xs font-semibold border-b border-[#dee5f0]">
-                        Baseline
-                      </figcaption>
-                      {diff.baselinePngBase64 ? (
-                        // eslint-disable-next-line @next/next/no-img-element
-                        <img
-                          src={`data:image/png;base64,${diff.baselinePngBase64}`}
-                          alt={`Baseline ${diff.viewport} screenshot`}
-                          className="w-full h-auto object-contain"
-                        />
-                      ) : (
-                        <p className="p-3 text-xs text-[#59667c]">Not captured.</p>
-                      )}
-                    </figure>
-                    <figure className="rounded-lg border border-[#dee5f0] bg-[#f7f9fc] overflow-hidden">
-                      <figcaption className="px-3 py-1.5 text-xs font-semibold border-b border-[#dee5f0]">
-                        Candidate
-                      </figcaption>
-                      {diff.candidatePngBase64 ? (
-                        // eslint-disable-next-line @next/next/no-img-element
-                        <img
-                          src={`data:image/png;base64,${diff.candidatePngBase64}`}
-                          alt={`Candidate ${diff.viewport} screenshot`}
-                          className="w-full h-auto object-contain"
-                        />
-                      ) : (
-                        <p className="p-3 text-xs text-[#59667c]">Not captured.</p>
-                      )}
-                    </figure>
-                    <figure className="rounded-lg border border-[#dee5f0] bg-[#f7f9fc] overflow-hidden">
-                      <figcaption className="px-3 py-1.5 text-xs font-semibold border-b border-[#dee5f0]">
-                        Pixel Diff (red = changed)
-                      </figcaption>
-                      {diff.diffPngBase64 ? (
-                        // eslint-disable-next-line @next/next/no-img-element
-                        <img
-                          src={`data:image/png;base64,${diff.diffPngBase64}`}
-                          alt={`Diff ${diff.viewport} screenshot`}
-                          className="w-full h-auto object-contain"
-                        />
-                      ) : (
-                        <p className="p-3 text-xs text-[#59667c]">Diff unavailable.</p>
-                      )}
-                    </figure>
-                  </div>
-                </div>
+                <InteractiveVisualDiff
+                  key={diff.viewport}
+                  diff={diff}
+                  onZoom={(src, title) => setZoomedImage({ src, title })}
+                />
               ))}
             </div>
           </section>
@@ -526,10 +776,54 @@ export function EvidenceClient() {
               </button>
             </div>
           </div>
+          {outputTab === "json" && (
+            <div className="px-5 pt-3 flex items-center justify-between gap-2 text-xs text-[#59667c]">
+              <label htmlFor="evidence-include-pngs" className="inline-flex items-center gap-2 cursor-pointer">
+                <input
+                  id="evidence-include-pngs"
+                  name="includeBase64Pngs"
+                  type="checkbox"
+                  checked={includeBase64InJson}
+                  onChange={e => setIncludeBase64InJson(e.target.checked)}
+                />
+                <span>Include base64 PNGs in JSON (off by default to keep clipboard &amp; LLM context compact)</span>
+              </label>
+            </div>
+          )}
           <div className="p-4">
             <pre className="code-panel">{activeOutputText}</pre>
           </div>
         </section>
+      )}
+
+      {zoomedImage && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={zoomedImage.title}
+          onClick={() => setZoomedImage(null)}
+          className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4"
+        >
+          <div
+            onClick={e => e.stopPropagation()}
+            className="bg-white rounded-xl max-w-5xl max-h-[90vh] overflow-auto shadow-2xl border border-[#dee5f0]"
+          >
+            <div className="px-4 py-2.5 border-b border-[#dee5f0] flex items-center justify-between gap-4">
+              <span className="text-sm font-bold text-[#182339] capitalize">{zoomedImage.title}</span>
+              <button
+                type="button"
+                onClick={() => setZoomedImage(null)}
+                className="btn-secondary text-xs py-1 px-2.5"
+              >
+                Close
+              </button>
+            </div>
+            <div className="p-4 bg-[#f7f9fc]">
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img src={zoomedImage.src} alt={zoomedImage.title} className="max-w-full h-auto mx-auto" />
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );
@@ -537,25 +831,31 @@ export function EvidenceClient() {
 
 const CLI_SNIPPETS = [
   {
+    id: "setup",
+    title: "1. Clone & install AppPulse QA CLI once (or run from any project)",
+    code: `git clone ${REPO_URL}.git
+cd apppulse-qa && npm ci`
+  },
+  {
     id: "static",
-    title: "1. Static audit (URL or local HTML)",
+    title: "2. Static audit (URL or local HTML)",
     code: `npm run cli -- static https://example.com --brief BRIEF.md --prompt fix.txt
 npm run cli -- static ./index.html --out report.json --fail-on blocker`
   },
   {
     id: "run",
-    title: "2. Universal Playwright runtime + visual bundle",
+    title: "3. Universal Playwright runtime + visual bundle",
     code: `npm i -D playwright && npx playwright install chromium
 npm run cli -- run http://127.0.0.1:3000 --allow-local --out apppulse-bundle.json --build v1.0.0`
   },
   {
     id: "compare",
-    title: "3. Compare baseline vs. candidate bundles",
+    title: "4. Compare baseline vs. candidate bundles",
     code: `npm run cli -- compare baseline.json candidate.json --tolerance 0.1 --out diff.json --prompt fix.txt`
   },
   {
     id: "gha",
-    title: "4. GitHub Actions CI workflow (zero server cost)",
+    title: "5. GitHub Actions CI workflow (works in any external repo, zero server cost)",
     code: `name: AppPulse QA
 on: [pull_request]
 jobs:
@@ -563,11 +863,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          repository: hmm237/apppulse-qa
+          path: .apppulse-qa
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - run: npm i -D playwright && npx playwright install --with-deps chromium
-      - run: npx tsx bin/apppulse-cli.ts run https://your-preview.example --out apppulse-bundle.json
+      - working-directory: .apppulse-qa
+        run: |
+          npm ci
+          npm i -D playwright
+          npx playwright install --with-deps chromium
+          npm run cli -- run https://your-preview.example --out ../apppulse-bundle.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -592,7 +899,17 @@ export function CliGuideClient() {
   return (
     <div className="space-y-4">
       <section className="card p-5 space-y-2">
-        <h2 className="font-bold text-[#182339]">Bring-Your-Own Runner (CLI &amp; GitHub Actions)</h2>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="font-bold text-[#182339]">Bring-Your-Own Runner (CLI &amp; GitHub Actions)</h2>
+          <a
+            href={REPO_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="btn-secondary text-xs py-1 px-2.5"
+          >
+            View on GitHub ↗
+          </a>
+        </div>
         <p className="text-sm text-[#59667c]">
           Keep your cloud hosting free by running headless Chromium on your own machine or GitHub Actions CI,
           then uploading <code className="font-mono text-xs bg-[#eef1f7] px-1.5 py-0.5 rounded">apppulse-bundle.json</code>{" "}

@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { runStaticAudit } from "@/lib/audit";
 import { generateBriefMarkdown, generateFixPrompt } from "@/lib/prompts";
-import { safeFetchHtml } from "@/lib/target-safety";
+import { safeFetchHtml, safeFetchSameOriginScripts } from "@/lib/target-safety";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -9,7 +9,7 @@ export const dynamic = "force-dynamic";
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 
 function isValidationError(message: string): boolean {
-  return /(enter a |only public https|embedded credentials|port 443|local or private|private or reserved|redirect blocked|unsupported content type|exceeds the .* limit)/i.test(
+  return /(enter a |only public https|embedded credentials|port 443|local or private|private or reserved|redirect blocked|too many redirects|redirect target|unsupported content type|exceeds the .* limit)/i.test(
     message
   );
 }
@@ -71,6 +71,7 @@ export async function POST(request: Request) {
     }
     try {
       const fetched = await safeFetchHtml(body.url);
+      const externalScripts = await safeFetchSameOriginScripts(fetched.finalUrl, fetched.html);
       const report = runStaticAudit({
         mode: "url",
         target: fetched.finalUrl,
@@ -78,7 +79,10 @@ export async function POST(request: Request) {
         headers: fetched.headers,
         httpStatus: fetched.status,
         byteLength: fetched.byteLength,
-        durationMs: fetched.durationMs
+        durationMs: fetched.durationMs,
+        externalScripts,
+        cookieIssues: fetched.cookieIssues,
+        redirectChain: fetched.redirectChain
       });
       return NextResponse.json(
         {

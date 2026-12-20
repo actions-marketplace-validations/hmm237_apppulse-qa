@@ -77,11 +77,79 @@ describe("runStaticAudit", () => {
       headers: {
         "content-security-policy": "default-src 'self'; frame-ancestors 'none'",
         "strict-transport-security": "max-age=31536000; includeSubDomains",
-        "x-content-type-options": "nosniff"
+        "x-content-type-options": "nosniff",
+        "referrer-policy": "strict-origin-when-cross-origin"
       },
       httpStatus: 200
     });
     assert.equal(hardenedHeaders.readiness, "READY");
     assert.equal(hardenedHeaders.score, 100);
+  });
+
+  it("ignores HTML comments for DOM rules, decodes title entities, and accepts img-alt inside buttons", () => {
+    const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="description" content="Clean page" />
+  <title>AppPulse QA &amp; Fix Prompts</title>
+</head>
+<body>
+  <!-- <img src="http://commented.example.com/old.png"> <a href="#">Dead</a> -->
+  <h1>Main Heading</h1>
+  <button type="button"><img src="https://example.com/icon.png" alt="Settings" /></button>
+</body>
+</html>`;
+    const report = runStaticAudit({ mode: "html", target: "comments.html", html });
+    assert.equal(report.readiness, "READY");
+    assert.equal(report.score, 100);
+    assert.equal(report.summary.warnings, 0);
+    const titleFinding = report.findings.find(f => f.id === "title-present");
+    assert.equal(titleFinding?.evidence, "AppPulse QA & Fix Prompts");
+    assert.ok(report.findings.some(f => f.id === "h1-present"));
+    assert.ok(report.findings.some(f => f.id === "meta-description-present"));
+  });
+
+  it("detects leaked secrets in external JS bundles, zoom-disabled viewports, unlabeled inputs, wildcard CORS, and weak cookies", () => {
+    const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no" />
+  <meta name="description" content="Test" />
+  <title>Test</title>
+</head>
+<body>
+  <h1>Heading 1</h1>
+  <h1>Heading 2</h1>
+  <form><input type="email" placeholder="Email" /></form>
+</body>
+</html>`;
+    const report = runStaticAudit({
+      mode: "url",
+      target: "https://example.com/",
+      html,
+      headers: {
+        "content-security-policy": "default-src 'self'; frame-ancestors 'none'",
+        "strict-transport-security": "max-age=31536000",
+        "x-content-type-options": "nosniff",
+        "referrer-policy": "strict-origin-when-cross-origin",
+        "access-control-allow-origin": "*"
+      },
+      externalScripts: [
+        {
+          url: "https://example.com/assets/app.js",
+          content: 'const key = "sk-proj-SYNTHETIC0000000000000000000000000000";'
+        }
+      ],
+      cookieIssues: ["sid (missing Secure, HttpOnly)"]
+    });
+    assert.equal(report.readiness, "BLOCKED");
+    assert.equal(report.scannedScripts, 1);
+    assert.ok(report.findings.some(f => f.id === "secret-openai" && f.title.includes("/assets/app.js")));
+    assert.ok(report.findings.some(f => f.id === "viewport-zoom-disabled"));
+    assert.ok(report.findings.some(f => f.id === "form-control-unlabeled"));
+    assert.ok(report.findings.some(f => f.id === "h1-multiple"));
+    assert.ok(report.findings.some(f => f.id === "header-cors-wildcard"));
+    assert.ok(report.findings.some(f => f.id === "cookie-flags-weak"));
   });
 });
