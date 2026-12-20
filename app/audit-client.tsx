@@ -2,13 +2,14 @@
 
 import { useMemo, useState, useSyncExternalStore, type ChangeEvent, type FormEvent } from "react";
 import type { AuditCategory, AuditFinding, AuditReport } from "@/lib/audit";
+import type { EvidenceBundle } from "@/lib/bundle";
 import { generateBriefMarkdown, generateFixPrompt } from "@/lib/prompts";
 import type { SiteAuditReport } from "@/lib/sitemap";
 import { CloudClient } from "./cloud-client";
 import { CliGuideClient, EvidenceClient } from "./evidence-client";
 
 type WorkspaceTab = "audit" | "evidence" | "cloud" | "cli";
-type InputMode = "url" | "site" | "html";
+type InputMode = "url" | "browser" | "site" | "html";
 type FilterTab = "all" | AuditCategory | "passed";
 type OutputTab = "prompt" | "brief" | "json";
 
@@ -155,6 +156,11 @@ export function AuditClient() {
   const [initialShared] = useState<AuditResponse | null>(() => decodeShareReportFromHash());
   const [result, setResult] = useState<AuditResponse | null>(initialShared);
   const [siteResult, setSiteResult] = useState<SiteAuditResponse | null>(null);
+  const [browserResult, setBrowserResult] = useState<{
+    bundle: EvidenceBundle;
+    fixPrompt: string;
+    briefMarkdown: string;
+  } | null>(null);
   const [isSharedSnapshot, setIsSharedSnapshot] = useState<boolean>(Boolean(initialShared));
   const history = useSyncExternalStore(subscribeHistory, getHistorySnapshot, getServerHistorySnapshot);
   const [filter, setFilter] = useState<FilterTab>("all");
@@ -235,13 +241,47 @@ export function AuditClient() {
     }
   }
 
+  async function submitBrowserAudit(targetUrl: string) {
+    setLoading(true);
+    setError(null);
+    setCopied(null);
+    setResult(null);
+    setSiteResult(null);
+    setIsSharedSnapshot(false);
+    try {
+      const response = await fetch("/api/audit-browser", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: targetUrl })
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        setBrowserResult(null);
+        setError(typeof data?.error === "string" ? data.error : "Deep browser audit failed.");
+        return;
+      }
+      setBrowserResult(data as { bundle: EvidenceBundle; fixPrompt: string; briefMarkdown: string });
+      setOutputTab("prompt");
+    } catch {
+      setBrowserResult(null);
+      setError("Network error while running Deep Browser Audit.");
+    } finally {
+      setLoading(false);
+    }
+  }
+
   function handleFormSubmit(event: FormEvent) {
     event.preventDefault();
     if (mode === "url") {
+      setBrowserResult(null);
       void submitAudit({ mode: "url", url });
+    } else if (mode === "browser") {
+      void submitBrowserAudit(url);
     } else if (mode === "site") {
+      setBrowserResult(null);
       void submitSiteAudit(url, maxPages);
     } else {
+      setBrowserResult(null);
       void submitAudit({ mode: "html", html, label });
     }
   }
@@ -408,6 +448,17 @@ export function AuditClient() {
               <button
                 type="button"
                 role="tab"
+                aria-selected={mode === "browser"}
+                onClick={() => setMode("browser")}
+                className={`px-3 py-1.5 rounded-md text-sm font-semibold cursor-pointer ${
+                  mode === "browser" ? "bg-white text-[#182339] shadow-sm" : "text-[#59667c]"
+                }`}
+              >
+                Deep Browser (Pro)
+              </button>
+              <button
+                type="button"
+                role="tab"
                 aria-selected={mode === "site"}
                 onClick={() => setMode("site")}
                 className={`px-3 py-1.5 rounded-md text-sm font-semibold cursor-pointer ${
@@ -440,9 +491,11 @@ export function AuditClient() {
           </div>
 
           <form onSubmit={handleFormSubmit} className="space-y-4">
-            {mode === "url" ? (
+            {mode === "url" || mode === "browser" ? (
               <label htmlFor="audit-target-url" className="block space-y-1.5">
-                <span className="text-sm font-semibold text-[#182339]">Target URL (HTTPS only)</span>
+                <span className="text-sm font-semibold text-[#182339]">
+                  {mode === "browser" ? "Target URL for Hosted Chromium Audit (HTTPS only)" : "Target URL (HTTPS only)"}
+                </span>
                 <input
                   id="audit-target-url"
                   name="targetUrl"
@@ -454,7 +507,9 @@ export function AuditClient() {
                   className="w-full rounded-lg border border-[#c9d3e5] bg-white px-3 py-2 text-sm"
                 />
                 <span className="block text-xs text-[#59667c]">
-                  DNS-pinned SSRF guard enabled: follows up to 3 public HTTPS redirects, scans same-origin JS bundles for leaked secrets, and blocks private IPs or payloads over 2 MB.
+                  {mode === "browser"
+                    ? "Runs real headless Chromium (1280x800 desktop + 390x844 mobile) via Cloudflare Browser Rendering to audit hydrated SPAs and capture screenshots."
+                    : "DNS-pinned SSRF guard enabled: follows up to 3 public HTTPS redirects, scans same-origin JS bundles for leaked secrets, and blocks private IPs or payloads over 2 MB."}
                 </span>
               </label>
             ) : mode === "site" ? (
@@ -545,10 +600,14 @@ export function AuditClient() {
                 {loading
                   ? mode === "site"
                     ? "Crawling & Auditing Site..."
-                    : "Running Audit..."
+                    : mode === "browser"
+                      ? "Rendering in Chromium..."
+                      : "Running Audit..."
                   : mode === "site"
                     ? "Run Multi-Page Audit"
-                    : "Run Audit"}
+                    : mode === "browser"
+                      ? "Run Deep Browser Audit"
+                      : "Run Audit"}
               </button>
             </div>
           </form>
@@ -589,6 +648,57 @@ export function AuditClient() {
             </div>
           )}
         </section>
+
+        {browserResult && (
+          <section className="card p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <span className={readinessBadgeClass(browserResult.bundle.readiness)}>
+                  <span className="badge-dot" aria-hidden="true" />
+                  {browserResult.bundle.readiness}
+                </span>
+                <h2 className="mt-1 text-lg font-bold text-[#182339] break-all">
+                  {browserResult.bundle.targetUrl} (Hosted Chromium)
+                </h2>
+              </div>
+              <p className="text-3xl font-extrabold text-[#182339]">
+                {browserResult.bundle.score}
+                <span className="text-base font-semibold text-[#59667c]">/100</span>
+              </p>
+            </div>
+
+            <div className="grid sm:grid-cols-2 gap-3">
+              {browserResult.bundle.captures.desktop && (
+                <figure className="rounded-lg border border-[#dee5f0] bg-[#f7f9fc] overflow-hidden">
+                  <figcaption className="px-3 py-1.5 text-xs font-semibold border-b border-[#dee5f0]">
+                    Desktop (1280×800)
+                  </figcaption>
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img
+                    src={`data:image/png;base64,${browserResult.bundle.captures.desktop.pngBase64}`}
+                    alt="Hosted desktop screenshot"
+                    className="w-full h-auto"
+                  />
+                </figure>
+              )}
+              {browserResult.bundle.captures.mobile && (
+                <figure className="rounded-lg border border-[#dee5f0] bg-[#f7f9fc] overflow-hidden">
+                  <figcaption className="px-3 py-1.5 text-xs font-semibold border-b border-[#dee5f0]">
+                    Mobile (390×844)
+                  </figcaption>
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img
+                    src={`data:image/png;base64,${browserResult.bundle.captures.mobile.pngBase64}`}
+                    alt="Hosted mobile screenshot"
+                    className="w-full h-auto"
+                  />
+                </figure>
+              )}
+            </div>
+
+            <pre className="code-panel">{browserResult.fixPrompt}</pre>
+          </section>
+        )}
 
         {siteResult && (
           <>

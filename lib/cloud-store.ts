@@ -3,9 +3,12 @@ import type { AlertChannel } from "./alerts";
 import type { EvidenceBundle } from "./bundle";
 import { sha256Hex } from "./bundle";
 import type { PlanId } from "./billing";
+import { getHostedBrowserStatus } from "./hosted-browser";
+import { deleteR2Object, getR2Config, getR2Json, putR2Json } from "./r2";
 
 export interface CloudBaselineRecord {
   id: string;
+  workspaceId: string;
   projectName: string;
   branch: string;
   targetUrl: string;
@@ -22,6 +25,7 @@ export interface CloudBaselineRecord {
 
 export interface WatchdogMonitorRecord {
   id: string;
+  workspaceId: string;
   name: string;
   url: string;
   intervalHours: number;
@@ -54,6 +58,7 @@ export interface CloudStatusInfo {
   r2Configured: boolean;
   stripeConfigured: boolean;
   resendConfigured: boolean;
+  hostedBrowserConfigured: boolean;
 }
 
 interface MemoryStoreState {
@@ -121,18 +126,38 @@ export function getCloudStatus(): CloudStatusInfo {
   return {
     backend: d1Configured ? "cloudflare-d1" : "local-preview",
     d1Configured,
-    r2Configured: Boolean(process.env.CLOUDFLARE_R2_BUCKET_NAME),
+    r2Configured: Boolean(getR2Config()),
     stripeConfigured: Boolean(
       process.env.STRIPE_SECRET_KEY && (process.env.STRIPE_PRICE_PRO || process.env.STRIPE_PRICE_TEAM)
     ),
-    resendConfigured: Boolean(process.env.RESEND_API_KEY)
+    resendConfigured: Boolean(process.env.RESEND_API_KEY),
+    hostedBrowserConfigured: getHostedBrowserStatus().configured
   };
 }
 
-export async function listCloudBaselines(): Promise<CloudBaselineRecord[]> {
+export async function getWorkspacePlan(email: string): Promise<PlanId> {
+  const normalized = email.trim().toLowerCase();
+  if (!normalized) return "free";
+
+  if (isCloudflareD1Configured()) {
+    const rows = await queryD1<{ plan: PlanId; status: string }>(
+      `SELECT plan, status FROM subscriptions WHERE workspace_email = ? LIMIT 1`,
+      [normalized]
+    );
+    if (rows.length && rows[0].status === "active") {
+      return rows[0].plan;
+    }
+    return "free";
+  }
+
+  return getMemoryStore().plansByEmail[normalized] ?? "free";
+}
+
+export async function listCloudBaselines(workspaceId: string): Promise<CloudBaselineRecord[]> {
   if (isCloudflareD1Configured()) {
     const rows = await queryD1<{
       id: string;
+      workspace_id: string;
       project_id: string;
       branch: string;
       build_label: string | null;
@@ -144,11 +169,13 @@ export async function listCloudBaselines(): Promise<CloudBaselineRecord[]> {
       created_at: string;
       approved_at: string | null;
     }>(
-      `SELECT id, project_id, branch, build_label, status, score, readiness, r2_key, bundle_sha256, created_at, approved_at
-       FROM baselines ORDER BY created_at DESC LIMIT 50`
+      `SELECT id, workspace_id, project_id, branch, build_label, status, score, readiness, r2_key, bundle_sha256, created_at, approved_at
+       FROM baselines WHERE workspace_id = ? ORDER BY created_at DESC LIMIT 50`,
+      [workspaceId]
     );
     return rows.map(row => ({
       id: row.id,
+      workspaceId: row.workspace_id,
       projectName: row.project_id,
       branch: row.branch,
       targetUrl: "",
@@ -163,10 +190,35 @@ export async function listCloudBaselines(): Promise<CloudBaselineRecord[]> {
     }));
   }
 
-  return getMemoryStore().baselines.slice(0, 50);
+  return getMemoryStore()
+    .baselines.filter(b => b.workspaceId === workspaceId)
+    .slice(0, 50);
+}
+
+export async function loadCloudBaselineBundle(
+  workspaceId: string,
+  id: string
+): Promise<{ record: CloudBaselineRecord; bundle: EvidenceBundle }> {
+  const list = await listCloudBaselines(workspaceId);
+  const record = list.find(b => b.id === id);
+  if (!record) throw new Error("Baseline record not found in your workspace.");
+
+  if (record.bundle) {
+    return { record, bundle: record.bundle };
+  }
+
+  const fromR2 = await getR2Json<EvidenceBundle>(record.r2Key);
+  if (fromR2) {
+    return { record, bundle: fromR2 };
+  }
+
+  throw new Error(
+    "Bundle payload is not available in R2 (set CLOUDFLARE_R2_ACCESS_KEY_ID and CLOUDFLARE_R2_SECRET_ACCESS_KEY to enable persistent R2 bundle storage)."
+  );
 }
 
 export async function saveCloudBaseline(input: {
+  workspaceId: string;
   projectName: string;
   branch: string;
   bundle: EvidenceBundle;
@@ -178,11 +230,17 @@ export async function saveCloudBaseline(input: {
   const branch = input.branch.trim().slice(0, 60) || "main";
   const serialized = JSON.stringify(input.bundle);
   const bundleSha256 = sha256Hex(Buffer.from(serialized, "utf8"));
-  const r2Key = `bundles/${projectName}/${branch}/${id}.json`;
+  const r2Key = `bundles/${input.workspaceId}/${projectName}/${branch}/${id}.json`;
   const status: CloudBaselineRecord["status"] = input.approveImmediately ? "approved" : "candidate";
+
+  // Persist raw bundle to Cloudflare R2 if configured
+  if (getR2Config()) {
+    await putR2Json(r2Key, input.bundle);
+  }
 
   const record: CloudBaselineRecord = {
     id,
+    workspaceId: input.workspaceId,
     projectName,
     branch,
     targetUrl: input.bundle.targetUrl,
@@ -199,20 +257,22 @@ export async function saveCloudBaseline(input: {
 
   if (isCloudflareD1Configured()) {
     await queryD1(
-      `INSERT OR IGNORE INTO projects (id, name, target_url, default_branch, created_at) VALUES (?, ?, ?, ?, ?)`,
-      [projectName, projectName, input.bundle.targetUrl, branch, now]
+      `INSERT OR IGNORE INTO projects (id, workspace_id, name, target_url, default_branch, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      [`${input.workspaceId}:${projectName}`, input.workspaceId, projectName, input.bundle.targetUrl, branch, now]
     );
     if (input.approveImmediately) {
       await queryD1(
-        `UPDATE baselines SET status = 'archived' WHERE project_id = ? AND branch = ? AND status = 'approved'`,
-        [projectName, branch]
+        `UPDATE baselines SET status = 'archived' WHERE workspace_id = ? AND project_id = ? AND branch = ? AND status = 'approved'`,
+        [input.workspaceId, projectName, branch]
       );
     }
     await queryD1(
-      `INSERT INTO baselines (id, project_id, branch, build_label, status, score, readiness, r2_key, bundle_sha256, created_at, approved_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO baselines (id, workspace_id, project_id, branch, build_label, status, score, readiness, r2_key, bundle_sha256, created_at, approved_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         record.id,
+        input.workspaceId,
         projectName,
         branch,
         record.buildLabel,
@@ -231,42 +291,55 @@ export async function saveCloudBaseline(input: {
   const store = getMemoryStore();
   if (input.approveImmediately) {
     for (const item of store.baselines) {
-      if (item.projectName === projectName && item.branch === branch && item.status === "approved") {
+      if (
+        item.workspaceId === input.workspaceId &&
+        item.projectName === projectName &&
+        item.branch === branch &&
+        item.status === "approved"
+      ) {
         item.status = "archived";
       }
     }
   }
   store.baselines.unshift(record);
-  if (store.baselines.length > 50) store.baselines.length = 50;
+  if (store.baselines.length > 200) store.baselines.length = 200;
   return record;
 }
 
-export async function approveCloudBaseline(id: string): Promise<CloudBaselineRecord> {
+export async function approveCloudBaseline(workspaceId: string, id: string): Promise<CloudBaselineRecord> {
   const now = new Date().toISOString();
 
   if (isCloudflareD1Configured()) {
     const rows = await queryD1<{ project_id: string; branch: string }>(
-      `SELECT project_id, branch FROM baselines WHERE id = ?`,
-      [id]
+      `SELECT project_id, branch FROM baselines WHERE id = ? AND workspace_id = ?`,
+      [id, workspaceId]
     );
-    if (!rows.length) throw new Error("Baseline record not found.");
+    if (!rows.length) throw new Error("Baseline record not found in your workspace.");
     const { project_id, branch } = rows[0];
     await queryD1(
-      `UPDATE baselines SET status = 'archived' WHERE project_id = ? AND branch = ? AND status = 'approved'`,
-      [project_id, branch]
+      `UPDATE baselines SET status = 'archived' WHERE workspace_id = ? AND project_id = ? AND branch = ? AND status = 'approved'`,
+      [workspaceId, project_id, branch]
     );
-    await queryD1(`UPDATE baselines SET status = 'approved', approved_at = ? WHERE id = ?`, [now, id]);
-    const list = await listCloudBaselines();
+    await queryD1(
+      `UPDATE baselines SET status = 'approved', approved_at = ? WHERE id = ? AND workspace_id = ?`,
+      [now, id, workspaceId]
+    );
+    const list = await listCloudBaselines(workspaceId);
     const updated = list.find(item => item.id === id);
     if (!updated) throw new Error("Baseline record not found after approval.");
     return updated;
   }
 
   const store = getMemoryStore();
-  const target = store.baselines.find(b => b.id === id);
-  if (!target) throw new Error("Baseline record not found.");
+  const target = store.baselines.find(b => b.id === id && b.workspaceId === workspaceId);
+  if (!target) throw new Error("Baseline record not found in your workspace.");
   for (const item of store.baselines) {
-    if (item.projectName === target.projectName && item.branch === target.branch && item.status === "approved") {
+    if (
+      item.workspaceId === workspaceId &&
+      item.projectName === target.projectName &&
+      item.branch === target.branch &&
+      item.status === "approved"
+    ) {
       item.status = "archived";
     }
   }
@@ -275,22 +348,31 @@ export async function approveCloudBaseline(id: string): Promise<CloudBaselineRec
   return target;
 }
 
-export async function deleteCloudBaseline(id: string): Promise<void> {
+export async function deleteCloudBaseline(workspaceId: string, id: string): Promise<void> {
+  const list = await listCloudBaselines(workspaceId);
+  const target = list.find(b => b.id === id);
+  if (!target) return;
+
+  if (getR2Config()) {
+    await deleteR2Object(target.r2Key).catch(() => false);
+  }
+
   if (isCloudflareD1Configured()) {
-    await queryD1(`DELETE FROM baselines WHERE id = ?`, [id]);
+    await queryD1(`DELETE FROM baselines WHERE id = ? AND workspace_id = ?`, [id, workspaceId]);
     return;
   }
   const store = getMemoryStore();
-  store.baselines = store.baselines.filter(b => b.id !== id);
+  store.baselines = store.baselines.filter(b => !(b.id === id && b.workspaceId === workspaceId));
 }
 
-export async function listWatchdogMonitors(): Promise<{
+export async function listWatchdogMonitors(workspaceId: string): Promise<{
   monitors: WatchdogMonitorRecord[];
   runs: WatchdogRunRecord[];
 }> {
   if (isCloudflareD1Configured()) {
     const mRows = await queryD1<{
       id: string;
+      workspace_id: string;
       name: string;
       url: string;
       interval_hours: number;
@@ -302,23 +384,29 @@ export async function listWatchdogMonitors(): Promise<{
       last_readiness: string | null;
       last_checked_at: string | null;
       created_at: string;
-    }>(`SELECT * FROM watchdog_monitors ORDER BY created_at DESC LIMIT 50`);
+    }>(`SELECT * FROM watchdog_monitors WHERE workspace_id = ? ORDER BY created_at DESC LIMIT 50`, [
+      workspaceId
+    ]);
 
-    const rRows = await queryD1<{
-      id: string;
-      monitor_id: string;
-      score: number;
-      readiness: string;
-      blockers: number;
-      warnings: number;
-      alert_sent: number;
-      summary: string;
-      checked_at: string;
-    }>(`SELECT * FROM watchdog_runs ORDER BY checked_at DESC LIMIT 30`);
+    const monitorIds = new Set(mRows.map(m => m.id));
+    const rRows = mRows.length
+      ? await queryD1<{
+          id: string;
+          monitor_id: string;
+          score: number;
+          readiness: string;
+          blockers: number;
+          warnings: number;
+          alert_sent: number;
+          summary: string;
+          checked_at: string;
+        }>(`SELECT * FROM watchdog_runs ORDER BY checked_at DESC LIMIT 60`)
+      : [];
 
     return {
       monitors: mRows.map(r => ({
         id: r.id,
+        workspaceId: r.workspace_id,
         name: r.name,
         url: r.url,
         intervalHours: r.interval_hours,
@@ -331,29 +419,33 @@ export async function listWatchdogMonitors(): Promise<{
         lastCheckedAt: r.last_checked_at,
         createdAt: r.created_at
       })),
-      runs: rRows.map(r => ({
-        id: r.id,
-        monitorId: r.monitor_id,
-        score: r.score,
-        readiness: r.readiness,
-        blockers: r.blockers,
-        warnings: r.warnings,
-        alertSent: r.alert_sent === 1,
-        alertDetail: r.alert_sent === 1 ? "Delivered" : "Not triggered",
-        summary: r.summary,
-        checkedAt: r.checked_at
-      }))
+      runs: rRows
+        .filter(r => monitorIds.has(r.monitor_id))
+        .slice(0, 30)
+        .map(r => ({
+          id: r.id,
+          monitorId: r.monitor_id,
+          score: r.score,
+          readiness: r.readiness,
+          blockers: r.blockers,
+          warnings: r.warnings,
+          alertSent: r.alert_sent === 1,
+          alertDetail: r.alert_sent === 1 ? "Delivered" : "Not triggered",
+          summary: r.summary,
+          checkedAt: r.checked_at
+        }))
     };
   }
 
   const store = getMemoryStore();
-  return {
-    monitors: store.monitors.slice(0, 50),
-    runs: store.runs.slice(0, 30)
-  };
+  const monitors = store.monitors.filter(m => m.workspaceId === workspaceId).slice(0, 50);
+  const monitorIds = new Set(monitors.map(m => m.id));
+  const runs = store.runs.filter(r => monitorIds.has(r.monitorId)).slice(0, 30);
+  return { monitors, runs };
 }
 
 export async function createWatchdogMonitor(input: {
+  workspaceId: string;
   name: string;
   url: string;
   intervalHours: number;
@@ -364,6 +456,7 @@ export async function createWatchdogMonitor(input: {
   const now = new Date().toISOString();
   const record: WatchdogMonitorRecord = {
     id: randomUUID(),
+    workspaceId: input.workspaceId,
     name: input.name.trim().slice(0, 80) || input.url,
     url: input.url,
     intervalHours: Math.max(1, Math.min(24, Math.floor(input.intervalHours || 6))),
@@ -379,10 +472,11 @@ export async function createWatchdogMonitor(input: {
 
   if (isCloudflareD1Configured()) {
     await queryD1(
-      `INSERT INTO watchdog_monitors (id, name, url, interval_hours, min_score, alert_channel, alert_target, enabled, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+      `INSERT INTO watchdog_monitors (id, workspace_id, name, url, interval_hours, min_score, alert_channel, alert_target, enabled, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
       [
         record.id,
+        input.workspaceId,
         record.name,
         record.url,
         record.intervalHours,
@@ -400,13 +494,13 @@ export async function createWatchdogMonitor(input: {
   return record;
 }
 
-export async function deleteWatchdogMonitor(id: string): Promise<void> {
+export async function deleteWatchdogMonitor(workspaceId: string, id: string): Promise<void> {
   if (isCloudflareD1Configured()) {
-    await queryD1(`DELETE FROM watchdog_monitors WHERE id = ?`, [id]);
+    await queryD1(`DELETE FROM watchdog_monitors WHERE id = ? AND workspace_id = ?`, [id, workspaceId]);
     return;
   }
   const store = getMemoryStore();
-  store.monitors = store.monitors.filter(m => m.id !== id);
+  store.monitors = store.monitors.filter(m => !(m.id === id && m.workspaceId === workspaceId));
   store.runs = store.runs.filter(r => r.monitorId !== id);
 }
 
@@ -443,7 +537,7 @@ export async function recordWatchdogRun(run: Omit<WatchdogRunRecord, "id" | "che
 
   const store = getMemoryStore();
   store.runs.unshift(record);
-  if (store.runs.length > 50) store.runs.length = 50;
+  if (store.runs.length > 100) store.runs.length = 100;
   const monitor = store.monitors.find(m => m.id === record.monitorId);
   if (monitor) {
     monitor.lastScore = record.score;

@@ -2,7 +2,8 @@
 
 import { useCallback, useEffect, useState, type ChangeEvent, type FormEvent } from "react";
 import type { AlertChannel } from "@/lib/alerts";
-import type { PlanDefinition } from "@/lib/billing";
+import type { PlanDefinition, PlanId } from "@/lib/billing";
+import type { BundleComparisonResult } from "@/lib/bundle";
 import type {
   CloudBaselineRecord,
   CloudStatusInfo,
@@ -12,10 +13,31 @@ import type {
 
 type CloudSubTab = "watchdog" | "baselines" | "plans";
 
+interface AuthUserView {
+  workspaceId: string;
+  email: string;
+  name: string;
+  provider: "github" | "email" | "preview";
+  plan: PlanId;
+  limits: PlanDefinition["limits"];
+}
+
+interface CloudDiffView {
+  approvedBaselineId: string;
+  candidateId: string;
+  comparison: BundleComparisonResult;
+  fixPrompt: string;
+  briefMarkdown: string;
+}
+
 export function CloudClient() {
   const [subTab, setSubTab] = useState<CloudSubTab>("watchdog");
+  const [user, setUser] = useState<AuthUserView | null>(null);
+  const [githubConfigured, setGithubConfigured] = useState(false);
+  const [loginEmail, setLoginEmail] = useState("");
   const [status, setStatus] = useState<CloudStatusInfo | null>(null);
   const [baselines, setBaselines] = useState<CloudBaselineRecord[]>([]);
+  const [cloudDiff, setCloudDiff] = useState<CloudDiffView | null>(null);
   const [monitors, setMonitors] = useState<WatchdogMonitorRecord[]>([]);
   const [runs, setRuns] = useState<WatchdogRunRecord[]>([]);
   const [plans, setPlans] = useState<PlanDefinition[]>([]);
@@ -41,32 +63,118 @@ export function CloudClient() {
 
   const refreshAll = useCallback(async () => {
     try {
-      const [baseRes, monRes, planRes] = await Promise.all([
-        fetch("/api/cloud/baselines", { cache: "no-store" }),
-        fetch("/api/cloud/monitors", { cache: "no-store" }),
+      const [meRes, planRes] = await Promise.all([
+        fetch("/api/auth/me", { cache: "no-store" }),
         fetch("/api/billing/checkout", { cache: "no-store" })
       ]);
-      if (baseRes.ok) {
-        const d = (await baseRes.json()) as { status: CloudStatusInfo; baselines: CloudBaselineRecord[] };
-        setStatus(d.status);
-        setBaselines(d.baselines);
-      }
-      if (monRes.ok) {
-        const d = (await monRes.json()) as {
-          monitors: WatchdogMonitorRecord[];
-          runs: WatchdogRunRecord[];
-        };
-        setMonitors(d.monitors);
-        setRuns(d.runs);
-      }
       if (planRes.ok) {
         const d = (await planRes.json()) as { plans: PlanDefinition[] };
         setPlans(d.plans);
+      }
+      if (meRes.ok) {
+        const me = (await meRes.json()) as {
+          authenticated: boolean;
+          user: AuthUserView | null;
+          providers: { githubConfigured: boolean };
+          cloudStatus: CloudStatusInfo;
+        };
+        setUser(me.user);
+        setGithubConfigured(me.providers.githubConfigured);
+        setStatus(me.cloudStatus);
+        if (me.authenticated && me.user) {
+          setBillingEmail(prev => prev || me.user?.email || "");
+          const [baseRes, monRes] = await Promise.all([
+            fetch("/api/cloud/baselines", { cache: "no-store" }),
+            fetch("/api/cloud/monitors", { cache: "no-store" })
+          ]);
+          if (baseRes.ok) {
+            const d = (await baseRes.json()) as { baselines: CloudBaselineRecord[] };
+            setBaselines(d.baselines);
+          }
+          if (monRes.ok) {
+            const d = (await monRes.json()) as {
+              monitors: WatchdogMonitorRecord[];
+              runs: WatchdogRunRecord[];
+            };
+            setMonitors(d.monitors);
+            setRuns(d.runs);
+          }
+        } else {
+          setBaselines([]);
+          setMonitors([]);
+          setRuns([]);
+        }
       }
     } catch {
       // Ignore initial background refresh network error.
     }
   }, []);
+
+  async function handleSignIn(event: FormEvent) {
+    event.preventDefault();
+    setBusy("signin");
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await fetch("/api/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: loginEmail })
+      });
+      const data = (await res.json()) as { mode?: string; message?: string; error?: string };
+      if (!res.ok) {
+        setError(data.error ?? "Sign-in failed.");
+        return;
+      }
+      setLoginEmail("");
+      setNotice(data.message ?? "Signed in to your private workspace.");
+      await refreshAll();
+    } catch {
+      setError("Network error while signing in.");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleSignOut() {
+    setBusy("signout");
+    setError(null);
+    setNotice(null);
+    setCloudDiff(null);
+    try {
+      await fetch("/api/auth/logout", { method: "POST" });
+      await refreshAll();
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleCompareVsApproved(candidateId: string) {
+    setBusy(`diff-${candidateId}`);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await fetch("/api/cloud/baselines/compare", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ candidateId, tolerance: 0.1 })
+      });
+      const data = (await res.json()) as CloudDiffView & { error?: string };
+      if (!res.ok) {
+        setCloudDiff(null);
+        setError(data.error ?? "Cloud comparison failed.");
+        return;
+      }
+      setCloudDiff(data);
+      setNotice(
+        `Compared against approved baseline: ${data.comparison.verdict} (score delta ${data.comparison.scoreDelta >= 0 ? "+" : ""}${data.comparison.scoreDelta}).`
+      );
+    } catch {
+      setError("Network error while comparing cloud baselines.");
+    } finally {
+      setBusy(null);
+    }
+  }
 
   useEffect(() => {
     let active = true;
@@ -283,16 +391,83 @@ export function CloudClient() {
           <div>
             <h2 className="font-bold text-[#182339]">Cloud Baselines, Scheduled Watchdog &amp; Plans</h2>
             <p className="text-xs text-[#59667c]">
-              Powered by Cloudflare Workers + D1 + R2 + Cron Triggers + Stripe Checkout.
+              Private per-user workspaces powered by Cloudflare D1 + R2 + Cron Triggers + Stripe.
             </p>
           </div>
-          {status && (
-            <span className={status.d1Configured ? "badge badge-ready" : "badge badge-info"}>
-              <span className="badge-dot" aria-hidden="true" />
-              {status.d1Configured ? "Cloudflare D1 Connected" : "Local Preview Store (Connect D1 for persistence)"}
-            </span>
-          )}
+          <div className="flex flex-wrap items-center gap-2">
+            {status && (
+              <span className={status.d1Configured ? "badge badge-ready" : "badge badge-info"}>
+                <span className="badge-dot" aria-hidden="true" />
+                {status.d1Configured ? "Cloudflare D1 + R2" : "Preview Store"}
+              </span>
+            )}
+            {user && (
+              <span className="text-xs bg-[#f3f6fc] border border-[#d3dceb] rounded-full px-3 py-1 text-[#182339] flex items-center gap-2">
+                <span>
+                  <strong>{user.email}</strong> ({user.plan.toUpperCase()})
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void handleSignOut()}
+                  disabled={busy !== null}
+                  className="text-[#9d2940] underline cursor-pointer"
+                >
+                  Sign out
+                </button>
+              </span>
+            )}
+          </div>
         </div>
+
+        {!user && (
+          <div className="rounded-xl border border-[#d3dceb] bg-[#f8faff] p-4 space-y-3">
+            <div>
+              <h3 className="text-sm font-bold text-[#182339]">Sign in to your private workspace</h3>
+              <p className="text-xs text-[#59667c]">
+                Your cloud baselines, Discord/Slack webhooks, and watchdog monitors are isolated to your account.
+              </p>
+            </div>
+            <form onSubmit={e => void handleSignIn(e)} className="flex flex-wrap items-end gap-2">
+              <label htmlFor="cloud-login-email" className="block flex-1 min-w-[220px] space-y-1">
+                <span className="text-xs font-semibold text-[#182339]">Email address</span>
+                <input
+                  id="cloud-login-email"
+                  name="loginEmail"
+                  type="email"
+                  required
+                  value={loginEmail}
+                  onChange={e => setLoginEmail(e.target.value)}
+                  placeholder="founder@your-app.com"
+                  className="w-full rounded-lg border border-[#c9d3e5] bg-white px-3 py-2 text-sm"
+                />
+              </label>
+              <button type="submit" disabled={busy !== null} className="btn-primary text-sm">
+                {busy === "signin" ? "Signing in..." : "Continue with Email"}
+              </button>
+              {githubConfigured && (
+                <a href="/api/auth/github" className="btn-secondary text-sm">
+                  Sign in with GitHub
+                </a>
+              )}
+            </form>
+          </div>
+        )}
+
+        {user && (
+          <div className="flex flex-wrap items-center gap-3 text-xs text-[#59667c] bg-[#f8faff] border border-[#e3e9f4] rounded-lg px-3 py-2">
+            <span>
+              Plan quota (<strong>{user.plan.toUpperCase()}</strong>):{" "}
+              <strong>
+                {monitors.length}/{user.limits.maxWatchdogMonitors}
+              </strong>{" "}
+              monitors ·{" "}
+              <strong>
+                {baselines.length}/{user.limits.maxCloudBaselines}
+              </strong>{" "}
+              cloud baselines
+            </span>
+          </div>
+        )}
 
         <div role="tablist" aria-label="Cloud section" className="inline-flex flex-wrap rounded-lg bg-[#eef1f7] p-1 gap-1">
           {(
@@ -614,16 +789,26 @@ export function CloudClient() {
                         R2: {b.r2Key} · SHA256: {b.bundleSha256.slice(0, 12)}…
                       </p>
                     </div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       {b.status !== "approved" && (
-                        <button
-                          type="button"
-                          disabled={busy !== null}
-                          onClick={() => void handleApproveBaseline(b.id)}
-                          className="btn-primary text-xs py-1 px-2.5"
-                        >
-                          {busy === `approve-${b.id}` ? "Approving..." : "Approve Baseline"}
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            disabled={busy !== null}
+                            onClick={() => void handleCompareVsApproved(b.id)}
+                            className="btn-secondary text-xs py-1 px-2.5"
+                          >
+                            {busy === `diff-${b.id}` ? "Diffing..." : "Compare vs. Approved"}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy !== null}
+                            onClick={() => void handleApproveBaseline(b.id)}
+                            className="btn-primary text-xs py-1 px-2.5"
+                          >
+                            {busy === `approve-${b.id}` ? "Approving..." : "Approve Baseline"}
+                          </button>
+                        </>
                       )}
                       <button
                         type="button"
@@ -639,6 +824,34 @@ export function CloudClient() {
               </ul>
             )}
           </section>
+
+          {cloudDiff && (
+            <section className="card p-5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="font-bold text-sm text-[#182339]">
+                  1-Click Cloud Diff Result — {cloudDiff.comparison.verdict} (Score Delta{" "}
+                  {cloudDiff.comparison.scoreDelta >= 0 ? "+" : ""}
+                  {cloudDiff.comparison.scoreDelta})
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => setCloudDiff(null)}
+                  className="text-xs text-[#59667c] underline cursor-pointer"
+                >
+                  Dismiss
+                </button>
+              </div>
+              <div className="flex flex-wrap gap-2 text-xs text-[#455269]">
+                {cloudDiff.comparison.visualDiffs.map(v => (
+                  <span key={v.viewport} className="rounded-full bg-[#f5f7fc] border border-[#d3dceb] px-2.5 py-1">
+                    {v.viewport}: <strong>{v.status}</strong>
+                    {v.percent !== null ? ` (${v.percent}%)` : ""}
+                  </span>
+                ))}
+              </div>
+              <pre className="code-panel">{cloudDiff.fixPrompt}</pre>
+            </section>
+          )}
         </div>
       )}
 

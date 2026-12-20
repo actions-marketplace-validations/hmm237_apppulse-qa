@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { dispatchWatchdogAlert } from "@/lib/alerts";
 import { runStaticAudit } from "@/lib/audit";
+import { getSessionFromRequest } from "@/lib/auth";
 import { listWatchdogMonitors, recordWatchdogRun } from "@/lib/cloud-store";
 import { safeFetchHtml, safeFetchSameOriginScripts } from "@/lib/target-safety";
 
@@ -8,6 +9,13 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 export async function POST(request: Request) {
+  const session = getSessionFromRequest(request);
+  if (!session) {
+    return NextResponse.json(
+      { error: "Sign in to run watchdog checks." },
+      { status: 401, headers: { "Cache-Control": "no-store" } }
+    );
+  }
   try {
     const body = (await request.json()) as { monitorId?: unknown; forceTestAlert?: unknown };
     if (typeof body.monitorId !== "string" || !body.monitorId.trim()) {
@@ -17,11 +25,11 @@ export async function POST(request: Request) {
       );
     }
 
-    const { monitors } = await listWatchdogMonitors();
+    const { monitors } = await listWatchdogMonitors(session.workspaceId);
     const monitor = monitors.find(m => m.id === body.monitorId);
     if (!monitor) {
       return NextResponse.json(
-        { error: "Monitor not found." },
+        { error: "Monitor not found in your workspace." },
         { status: 404, headers: { "Cache-Control": "no-store" } }
       );
     }
