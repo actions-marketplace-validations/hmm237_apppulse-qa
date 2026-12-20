@@ -4,9 +4,10 @@ import { useMemo, useState, useSyncExternalStore, type ChangeEvent, type FormEve
 import type { AuditCategory, AuditFinding, AuditReport } from "@/lib/audit";
 import { generateBriefMarkdown, generateFixPrompt } from "@/lib/prompts";
 import type { SiteAuditReport } from "@/lib/sitemap";
+import { CloudClient } from "./cloud-client";
 import { CliGuideClient, EvidenceClient } from "./evidence-client";
 
-type WorkspaceTab = "audit" | "evidence" | "cli";
+type WorkspaceTab = "audit" | "evidence" | "cloud" | "cli";
 type InputMode = "url" | "site" | "html";
 type FilterTab = "all" | AuditCategory | "passed";
 type OutputTab = "prompt" | "brief" | "json";
@@ -357,6 +358,7 @@ export function AuditClient() {
           [
             ["audit", "Instant Audit"],
             ["evidence", "Evidence & Visual Diff"],
+            ["cloud", "Cloud & Plans"],
             ["cli", "CLI, PR Bot & MCP"]
           ] as const
         ).map(([key, text]) => (
@@ -378,6 +380,10 @@ export function AuditClient() {
       {/* Keep EvidenceClient mounted so uploaded bundles and diff state persist across tab switches */}
       <div className={workspaceTab === "evidence" ? "block" : "hidden"} aria-hidden={workspaceTab !== "evidence"}>
         <EvidenceClient />
+      </div>
+
+      <div className={workspaceTab === "cloud" ? "block" : "hidden"} aria-hidden={workspaceTab !== "cloud"}>
+        <CloudClient />
       </div>
 
       <div className={workspaceTab === "cli" ? "block" : "hidden"} aria-hidden={workspaceTab !== "cli"}>
