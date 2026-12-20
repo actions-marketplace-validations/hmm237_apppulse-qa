@@ -440,19 +440,30 @@ export function runStaticAudit(input: AuditInput): AuditReport {
     }
 
     const acao = getHeader(headers, "access-control-allow-origin")?.trim();
-    if (acao === "*") {
+    const acac = getHeader(headers, "access-control-allow-credentials")?.trim().toLowerCase();
+    const cookieIssues = input.cookieIssues ?? [];
+    if (acao === "*" && acac === "true") {
+      findings.push({
+        id: "header-cors-wildcard",
+        category: "security",
+        severity: "blocker",
+        title: "Dangerous wildcard CORS with Access-Control-Allow-Credentials: true",
+        detail: "Combining wildcard Access-Control-Allow-Origin: * with credentials can expose authenticated responses.",
+        evidence: "Access-Control-Allow-Origin: *; Access-Control-Allow-Credentials: true",
+        fix: "Replace * with an explicit allowlist of trusted origins when credentials are enabled."
+      });
+    } else if (acao === "*" && cookieIssues.length > 0) {
       findings.push({
         id: "header-cors-wildcard",
         category: "security",
         severity: "warning",
-        title: "Permissive wildcard CORS header (Access-Control-Allow-Origin: *)",
-        detail: "Allowing any origin to read responses can expose user-specific or authenticated data.",
+        title: "Permissive wildcard CORS header on cookie-setting response",
+        detail: "Allowing any origin to read responses that set cookies can expose session-specific data.",
         evidence: "Access-Control-Allow-Origin: *",
-        fix: "Restrict Access-Control-Allow-Origin to explicit trusted origins or omit it on HTML pages."
+        fix: "Restrict Access-Control-Allow-Origin to explicit trusted origins or omit it on authenticated pages."
       });
     }
 
-    const cookieIssues = input.cookieIssues ?? [];
     if (cookieIssues.length > 0) {
       findings.push({
         id: "cookie-flags-weak",

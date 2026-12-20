@@ -78,7 +78,8 @@ describe("runStaticAudit", () => {
         "content-security-policy": "default-src 'self'; frame-ancestors 'none'",
         "strict-transport-security": "max-age=31536000; includeSubDomains",
         "x-content-type-options": "nosniff",
-        "referrer-policy": "strict-origin-when-cross-origin"
+        "referrer-policy": "strict-origin-when-cross-origin",
+        "access-control-allow-origin": "*"
       },
       httpStatus: 200
     });
